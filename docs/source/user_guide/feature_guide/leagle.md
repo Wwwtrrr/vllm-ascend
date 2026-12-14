@@ -19,6 +19,16 @@ controls decoder layers, shared loops, auxiliary target features, attention and
 vocabulary mapping. A matching verifier is required. No extra architecture flags
 or checkpoint conversion are needed.
 
+The shared drafter reads `loop_mode` from the checkpoint for eager execution
+and native ACL graph capture. `full` repeats the stack, `attn` repeats attention
+within each physical layer, and `ffn` repeats its FFN. Older checkpoints default
+to `full`. Each attention call keeps its own draft KV history.
+
+Omit `num_speculative_tokens` to use the saved proposal length, including 15-step
+checkpoints. Set it explicitly to override that length. For a target running
+with `FULL_DECODE_ONLY`, BS=1 and 15 draft tokens, a target verification batch
+uses a capture bucket of 16 tokens.
+
 Trained candidate-head checkpoints (`candidate_head=true`) are supported through
 the shared LEAGLE model in eager and native FULL ACL graphs. Low-rank retrieval
 selects Top-K rows of the original LM head, followed by exact candidate scoring

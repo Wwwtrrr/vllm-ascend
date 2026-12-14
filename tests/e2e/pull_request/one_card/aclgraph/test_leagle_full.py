@@ -71,14 +71,19 @@ def _architecture():
 
 
 @torch.inference_mode()
-def test_native_acl_graph_matches_eager_after_context_shrink():
+@pytest.mark.parametrize(
+    ("loop_mode", "steps"), [("full", 3), ("attn", 15), ("ffn", 15)]
+)
+def test_native_acl_graph_matches_eager_after_context_shrink(loop_mode, steps):
     torch.manual_seed(42)
-    model = _draft(_architecture()).to(device="npu", dtype=torch.bfloat16)
+    model = _draft({**_architecture(), "loop_mode": loop_mode}).to(
+        device="npu", dtype=torch.bfloat16
+    )
     inputs = LEagleGraphInputs.allocate(model, 257, 17, dtype=torch.bfloat16, device="npu")
     manager = LEagleGraphRunner(
         model,
         inputs,
-        3,
+        steps,
         NativeLEagleGraphBackend(torch.npu, torch.device("npu:0"), torch.npu.NPUGraph),
     )
     manager.capture()
@@ -88,20 +93,29 @@ def test_native_acl_graph_matches_eager_after_context_shrink():
         context = manager.project_context(features)
         torch.testing.assert_close(context, expected_context)
         anchor = torch.tensor([[5]], device="npu")
-        expected = model.propose_context(context[None], anchor, 3)
-        actual = manager.propose(context[None], anchor, 3)
+        expected = model.propose_context(context[None], anchor, steps)
+        actual = manager.propose(context[None], anchor, steps)
         torch.testing.assert_close(actual, expected)
     assert manager.proposal_replays == manager.projection_replays == 4
 
 
 @torch.inference_mode()
-@pytest.mark.parametrize("candidate", [
-    False, True, "quant",
-    "candidate_quant", "candidate_quant_direct",
-])
-def test_native_optimized_batch_cache_and_fused_norm_match_reference(candidate):
+@pytest.mark.parametrize(
+    ("candidate", "loop_mode"),
+    [
+        (False, "full"),
+        (True, "full"),
+        ("quant", "full"),
+        ("candidate_quant", "full"),
+        ("candidate_quant_direct", "full"),
+        (True, "attn"),
+        ("candidate_quant_direct", "ffn"),
+    ],
+)
+def test_native_optimized_batch_cache_and_fused_norm_match_reference(candidate, loop_mode):
     torch.manual_seed(42)
     config = _architecture()
+    config["loop_mode"] = loop_mode
     if candidate is True:
         config.update(candidate_head=True, candidate_head_rank=8, candidate_head_top_k=7)
     if candidate in ("candidate_quant", "candidate_quant_direct"):
@@ -268,7 +282,7 @@ def _serve(mode, target, draft, output_path, head_mode="none", tp="1"):
         gpu_memory_utilization=0.4,
     )
     if draft != "none":
-        kwargs["speculative_config"] = dict(method="leagle", model=draft, num_speculative_tokens=3)
+        kwargs["speculative_config"] = dict(method="leagle", model=draft)
         if head_mode == "quant":
             kwargs["speculative_config"]["leagle_lm_head_quantization"] = "w8a8"
         elif head_mode in ("candidate_quant", "candidate_quant_direct"):
