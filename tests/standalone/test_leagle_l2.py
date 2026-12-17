@@ -1,0 +1,76 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""CPU coverage for placement, reduction order and fallback without importing the plugin."""
+
+import importlib.util
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+
+@pytest.fixture(scope="module")
+def policy():
+    file = Path(__file__).resolve().parents[2] / "vllm_ascend/worker/v2/spec_decode/leagle_l2.py"
+    spec = importlib.util.spec_from_file_location("draft_l2", file)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize(
+    ("extra", "expected"),
+    [(0, None), (2, None), (3, "down"), (47, "down"), (48, "gate"), (95, "gate"), (96, None)],
+)
+def test_only_stream_an_extra_weight_when_it_frees_enough_space(policy, extra, expected):
+    mib = 1024**2
+    # 184 MiB plus an 8 MiB reserve. Streaming down frees 47.5 MiB.
+    assert policy._stream_extra((184 + extra) * mib, 95 * mib // 2, 95 * mib) == expected
+
+
+@pytest.mark.parametrize(("workers", "groups"), [(19, 10), (20, 19)])
+def test_rotation_keeps_weight_and_input_paired(policy, workers, groups):
+    order = policy._order(workers, groups)
+    assert order[0].tolist() == list(range(groups))
+    assert order[1].tolist() == list(reversed(range(groups)))
+    assert order[2, 0] == 1
+    if workers % 2:
+        assert torch.equal(order[-1], order[0])
+    x = torch.arange(4 * groups * 2).reshape(4, groups, 2).float()
+    w = torch.arange(workers * groups * 2).reshape(workers, groups, 2).float()
+    for weight, perm in zip(w, order):
+        assert torch.equal((x * weight).sum((1, 2)), (x[:, perm] * weight[perm]).sum((1, 2)))
+
+
+def test_eager_and_unsupported_buckets_keep_reference(policy):
+    state = SimpleNamespace(
+        model=SimpleNamespace(quantized_lm_head=None, tp=SimpleNamespace(size=1)),
+        rollout_forward=lambda b, c: (b, c),
+    )
+    runner = policy._CaptureExecution.__new__(policy._CaptureExecution)
+    runner.execution = state
+    assert runner.rollout_forward(1, 4096) == (1, 4096)
+    with torch.inference_mode():
+        assert runner.rollout_forward(0, 256) == (0, 256)
+        assert runner.rollout_forward(9, 256) == (9, 256)
+
+
+def test_tensor_parallel_falls_back_before_loading_kernel(policy):
+    state = SimpleNamespace(model=SimpleNamespace(tp=SimpleNamespace(size=2), quantized_lm_head=None))
+    assert policy.maybe_enable_l2(state) is state
+
+
+def test_mode_leaves_unrelated_and_biased_projections_alone(policy):
+    def reject(*args):
+        pytest.fail("Unrelated or biased operations must never reach the custom kernel")
+
+    x = torch.randn(3, 4)
+    w = torch.randn(5, 4)
+    bias = torch.randn(5)
+    ref = F.linear(x, w, bias)
+    projection = SimpleNamespace(original=w, run=reject)
+    with policy._DraftLinears({"out": projection}, None, 3, None):
+        assert torch.equal(F.linear(x, w, bias), ref)
+        assert torch.equal(F.linear(x, w.clone()), x @ w.t())

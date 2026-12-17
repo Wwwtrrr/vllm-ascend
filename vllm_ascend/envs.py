@@ -36,6 +36,10 @@ def _strict_binary_env(name: str, default: str = "0") -> bool:
 
 
 env_variables: dict[str, Callable[[], Any]] = {
+    # Experimental single-device LEAGLE draft projection cache policy.
+    # Non-sensitive. 0 (default) uses native projections, 1 enables the
+    # optional Ascend C library for eligible FULL decode graphs.
+    "VLLM_ASCEND_LEAGLE_L2": lambda: _strict_binary_env("VLLM_ASCEND_LEAGLE_L2"),
     # max compile thread number for package building. Usually, it is set to
     # the number of CPU cores. If not set, the default value is None, which
     # means all number of CPU cores will be used.

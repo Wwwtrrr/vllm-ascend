@@ -26,12 +26,21 @@ class AscendLEagleSpeculator(LEagleSpeculator):
                 release_source=release,
             )
             return
-        self.model.set_quantized_lm_head(
-            AscendLEagleInt8Head(self.model.lm_head.weight), release_source=release
-        )
+        self.model.set_quantized_lm_head(AscendLEagleInt8Head(self.model.lm_head.weight), release_source=release)
 
     def create_graph_backend(self):
         return NativeLEagleGraphBackend(torch.npu, self.device, torch.npu.NPUGraph)
+
+    def init_cudagraph_manager(self, cudagraph_mode):
+        super().init_cudagraph_manager(cudagraph_mode)
+        if self.graph_runner is None or self.execution is None:
+            return
+        from vllm_ascend import envs
+
+        if envs.VLLM_ASCEND_LEAGLE_L2:
+            from vllm_ascend.worker.v2.spec_decode.leagle_l2 import maybe_enable_l2
+
+            self.graph_runner.execution = maybe_enable_l2(self.execution)
 
     def create_rmsnorm_impl(self):
         def rms_norm(hidden, weight, epsilon):
