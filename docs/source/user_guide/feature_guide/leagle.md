@@ -275,3 +275,59 @@ and latency evaluation with the actual trained checkpoint before deployment.
 
 Inference-time decomposition has been removed. Delete the obsolete
 `leagle_candidate_svd_rank` option from existing launch configurations.
+
+## Experimental L2 reuse for single-device draft graphs
+
+This experiment lets repeated draft steps reuse more of the decoder weights.
+It keeps the W8A8 vocabulary head and the target model unchanged. The default
+is off. Use an editable checkout and source the CANN 9.2 environment before
+building the optional projection kernel.
+
+```bash
+bash csrc/leagle_l2/build.sh
+export VLLM_ASCEND_LEAGLE_L2=1
+```
+
+Start a fresh V2 worker with FULL decode graphs, 15 speculative tokens,
+`leagle_lm_head_quantization="w8a8"` and the default fused projections,
+context KV reuse and static draft KV. Eager execution and other proposal
+lengths keep the original path. Look for `LEAGLE L2 draft projections enabled`
+at startup. Setting the variable to 0 and restarting restores native capture.
+
+The first profile covers a single physical Qwen3-4B draft layer visited once
+per token on an A3 with 20 Cube cores. It expects BF16 projections, hidden
+width 2,560, FFN width 9,728, a full 151,936-row INT8 head in NZ layout,
+and graph batches of 1, 2, 4 or 8. Other shapes, multiple devices and missing
+kernel builds fall back to the normal implementation.
+
+The attention projection weights stream past L2. Before capturing each bucket,
+the worker estimates the space needed by the input projection, MLP, output
+scales and compact KV. It reserves 8 MiB for competing traffic in this
+192 MiB profile. Under pressure it can also stream the down projection or the
+larger gate/up matrix. The estimate cannot guarantee a hit rate. Near the
+capacity boundary the extra gather can cost more than it saves.
+
+The worker keeps the original weights and about 360 MiB of extra packed
+decoder weights. It also allocates activation indices, graph storage and
+temporary packing buffers. To preserve BF16 results the MLP paths reorder
+both operands to follow the native K reduction order. The worker checks
+sample projections against the installed CANN kernels during setup. Treat
+the profile as specific to the tested layout and runtime. Check accuracy,
+acceptance and latency on your checkpoint before deployment.
+
+### Compare on the same device
+
+Use a JSON list or mapping of token ID arrays from a held-out prompt set.
+Include at least four sequences of length 2,176 and eight of length 1,152.
+Run the commands from the plugin repository. Compare the throughput and
+per-request output hashes between the two JSON files. The benchmark times
+offline generation, including prefill and target verification, after warmup.
+
+```bash
+for mode in 0 1; do
+  VLLM_ASCEND_LEAGLE_L2=$mode VLLM_USE_V2_MODEL_RUNNER=1 \
+    python benchmarks/leagle/benchmark_leagle_l2.py \
+      --model /path/to/Qwen3-4B --draft /path/to/LEAGLE \
+      --prompts /path/to/prompts.json --output "leagle-l2-$mode.json"
+done
+```
