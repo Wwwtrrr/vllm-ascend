@@ -9,6 +9,7 @@ globally. The mode is local to the capture thread and inactive on replay.
 import ctypes
 import logging
 from pathlib import Path
+from typing import NamedTuple
 
 import torch
 import torch.nn.functional as F
@@ -17,12 +18,13 @@ from torch.overrides import TorchFunctionMode
 _LOG = logging.getLogger(__name__)
 _LIBRARY = Path(__file__).with_name("libleagle_l2.so")
 _MIB = 1 << 20
-_L2_BYTES = 192 * _MIB
+_A3_L2_BYTES = 192 * _MIB
 _RESERVE = 8 * _MIB
 _ROWS = (1, 2, 4, 8)
 _STEPS = 15
-_CORES = 20
+_A3_CORES = 20
 _HEAD = (2560, 151936)
+_ATTENTION_PROJECTIONS = ("qkv", "out")
 # This profile describes the physical BF16 matrices after fusion. Unknown
 # projections must be qualified separately, including their reduction order.
 _SHAPES = {
@@ -37,16 +39,34 @@ _ORDERED = {"gate": (1024, 256), "down": (128, 512)}
 _NZ = 29
 
 
-def _stream_extra(working_bytes: int, down_bytes: int, gate_bytes: int) -> str | None:
-    """Keep the two attention weights streaming, trade away one more only if worthwhile."""
-    excess = working_bytes + _RESERVE - _L2_BYTES
+class _DeviceProfile(NamedTuple):
+    cube_cores: int
+    l2_bytes: int
+    pack_cached_weights: bool
+
+
+def _device_profile(name: str, properties) -> _DeviceProfile | None:
+    cores = getattr(properties, "cube_core_num", 0)
+    if name.startswith("Ascend910_93") and cores == _A3_CORES:
+        return _DeviceProfile(cores, _A3_L2_BYTES, True)
+    l2_bytes = getattr(properties, "L2_cache_size", 0)
+    if name.startswith("Ascend910B") and cores > 0 and l2_bytes > _RESERVE:
+        return _DeviceProfile(cores, l2_bytes, False)
+    return None
+
+
+def _stream_extra(
+    working_bytes: int, down_bytes: int, gate_bytes: int, profile: _DeviceProfile, streamable: set[str]
+) -> str | None:
+    """Select a validated MLP weight to stream when it frees enough cache."""
+    excess = working_bytes + _RESERVE - profile.l2_bytes
     # Avoid the extra activation gather at the capacity boundary. Losing
     # less than a worker's slice did not justify the cost in the TP1 sweep.
-    if excess <= down_bytes // _CORES:
+    if excess <= down_bytes // profile.cube_cores:
         return None
-    if excess <= down_bytes:
+    if "down" in streamable and excess <= down_bytes:
         return "down"
-    if excess <= gate_bytes:
+    if "gate" in streamable and excess <= gate_bytes:
         return "gate"
     return None
 
@@ -106,17 +126,21 @@ def _eligible(state):
 class _Projection:
     """Hold weights and the index tensors for as long as their captured graphs live."""
 
-    def __init__(self, name, weight, launch, ops):
+    def __init__(self, name, weight, launch, ops, profile):
         self.original = weight
         self.launch = launch
-        self.packed = ops.npu_format_cast(weight.detach(), _NZ)
-        self.bypass = self.packed
+        self.packed = ops.npu_format_cast(weight.detach(), _NZ) if profile.pack_cached_weights else weight
+        self.bypass = None
         self.indices = {}
-        self.workers = _CORES
+        self.workers = profile.cube_cores
+        if name in _ATTENTION_PROJECTIONS:
+            self.bypass = self.packed if profile.pack_cached_weights else ops.npu_format_cast(weight.detach(), _NZ)
         if name in _ORDERED:
             n, k = weight.shape
             cols, self.block = _ORDERED[name]
             self.workers = n // cols
+            if self.workers > profile.cube_cores:
+                return
             groups = k // self.block
             order = _order(self.workers, groups)
             # Prepack once. Reordering both operands preserves the accumulation
@@ -154,7 +178,12 @@ class _Projection:
 
 class _DraftLinears(TorchFunctionMode):
     def __init__(self, projections, extra, batch, ops):
-        self.targets = {id(p.original): (p, key in ("qkv", "out", extra)) for key, p in projections.items()}
+        stream = (*_ATTENTION_PROJECTIONS, extra)
+        self.targets = {
+            id(p.original): (p, key in stream)
+            for key, p in projections.items()
+            if key in stream or p.packed is not p.original
+        }
         self.batch = batch
         self.ops = ops
 
@@ -182,10 +211,12 @@ class _DraftLinears(TorchFunctionMode):
 
 
 class _CaptureExecution:
-    def __init__(self, execution, projections, ops):
+    def __init__(self, execution, projections, ops, profile):
         self.execution = execution
         self.projections = projections
         self.ops = ops
+        self.profile = profile
+        self.streamable = {name for name in _ORDERED if projections[name].bypass is not None}
         self.kv_bytes_per_token = sum(
             t.shape[1] * t.shape[-1] * t.element_size() for pair in execution.prefix_kv for t in pair
         )
@@ -203,7 +234,7 @@ class _CaptureExecution:
         if batch not in _ROWS or torch.is_grad_enabled():
             return state.rollout_forward(batch, capacity)
         size = self.fixed_bytes + self.kv_bytes_per_token * batch * (capacity + state.tokens)
-        extra = _stream_extra(size, self.bytes["down"], self.bytes["gate"])
+        extra = _stream_extra(size, self.bytes["down"], self.bytes["gate"], self.profile, self.streamable)
         with _DraftLinears(self.projections, extra, batch, self.ops):
             return state.rollout_forward(batch, capacity)
 
@@ -212,19 +243,20 @@ class _CaptureExecution:
 def maybe_enable_l2(execution):
     """Build the opt-in profile before capture and preserve native fallback."""
     if not _eligible(execution):
+        _LOG.info("LEAGLE L2 uses native projections for this draft configuration")
         return execution
     import torch_npu
 
     model = execution.model
     head = model.quantized_lm_head
     device = head.weight_int8.device
-    props = torch.npu.get_device_properties(device)
-    if (
-        torch.npu.current_device() != device.index
-        or not torch.npu.get_device_name(device).startswith("Ascend910_93")
-        or getattr(props, "cube_core_num", None) != _CORES
-        or str(torch_npu.get_npu_format(head.weight_int8)) != "FRACTAL_NZ"
-    ):
+    if torch.npu.current_device() != device.index or str(torch_npu.get_npu_format(head.weight_int8)) != "FRACTAL_NZ":
+        _LOG.info("LEAGLE L2 uses native projections when the active device or INT8 head layout differs")
+        return execution
+    device_name = torch.npu.get_device_name(device)
+    profile = _device_profile(device_name, torch.npu.get_device_properties(device))
+    if profile is None:
+        _LOG.warning("LEAGLE L2 has no compatible device profile for %s. Keeping native projections.", device_name)
         return execution
     if not _LIBRARY.is_file():
         _LOG.warning("LEAGLE L2 kernel unavailable. Build csrc/leagle_l2/build.sh or disable VLLM_ASCEND_LEAGLE_L2.")
@@ -239,23 +271,43 @@ def maybe_enable_l2(execution):
         return execution
     launch.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int] * 5
     launch.restype = None
-    projections = {k: _Projection(k, w, launch, torch_npu) for k, w in weights.items()}
-    if any(
-        str(torch_npu.get_npu_format(t)) != "FRACTAL_NZ" for p in projections.values() for t in (p.packed, p.bypass)
-    ):
-        return execution
+    projections = {k: _Projection(k, w, launch, torch_npu, profile) for k, w in weights.items()}
     # CANN can choose different K orders as its tiling changes. Check the
     # actual weight copies against the installed runtime once before capture.
     # The private generator leaves serving's RNG state untouched.
     gen = torch.Generator(device="cpu").manual_seed(17)
     for key, proj in projections.items():
+        if profile.pack_cached_weights and str(torch_npu.get_npu_format(proj.packed)) != "FRACTAL_NZ":
+            return execution
+        if proj.bypass is not None and str(torch_npu.get_npu_format(proj.bypass)) != "FRACTAL_NZ":
+            proj.bypass = None
+            proj.indices.clear()
+        if proj.bypass is None and (key in _ATTENTION_PROJECTIONS or (profile.pack_cached_weights and key in _ORDERED)):
+            return execution
+        if proj.bypass is None and not profile.pack_cached_weights:
+            continue
         for rows in _ROWS:
             x = torch.randn((rows, 1, proj.original.shape[1]), dtype=torch.bfloat16, generator=gen, device="cpu").to(
                 device
             )
             ref = F.linear(x, proj.original)
-            if not torch.equal(proj.run(x, False), ref) or (key != "input" and not torch.equal(proj.run(x, True), ref)):
+            if profile.pack_cached_weights and not torch.equal(proj.run(x, False), ref):
                 _LOG.warning("LEAGLE L2 preflight failed for %s with %d rows. Keeping native projections.", key, rows)
                 return execution
-    _LOG.info("LEAGLE L2 draft projections enabled for eligible decode buckets")
-    return _CaptureExecution(execution, projections, torch_npu)
+            if proj.bypass is not None and not torch.equal(proj.run(x, True), ref):
+                if key in _ATTENTION_PROJECTIONS or profile.pack_cached_weights:
+                    _LOG.warning(
+                        "LEAGLE L2 preflight failed for %s with %d rows. Keeping native projections.", key, rows
+                    )
+                    return execution
+                _LOG.info("LEAGLE L2 keeps native %s projection on %s after the preflight", key, device_name)
+                proj.bypass = None
+                proj.indices.clear()
+                break
+    _LOG.info(
+        "LEAGLE L2 draft projections enabled on %s (%d Cube cores, %.1f MiB L2 budget)",
+        device_name,
+        profile.cube_cores,
+        profile.l2_bytes / _MIB,
+    )
+    return _CaptureExecution(execution, projections, torch_npu, profile)

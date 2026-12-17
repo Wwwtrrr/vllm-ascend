@@ -294,22 +294,31 @@ context KV reuse and static draft KV. Eager execution and other proposal
 lengths keep the original path. Look for `LEAGLE L2 draft projections enabled`
 at startup. Setting the variable to 0 and restarting restores native capture.
 
-The first profile covers a single physical Qwen3-4B draft layer visited once
-per token on an A3 with 20 Cube cores. It expects BF16 projections, hidden
-width 2,560, FFN width 9,728, a full 151,936-row INT8 head in NZ layout,
-and graph batches of 1, 2, 4 or 8. Other shapes, multiple devices and missing
-kernel builds fall back to the normal implementation.
+The model profile covers a single physical Qwen3-4B draft layer visited once
+per token. It expects BF16 projections, hidden width 2,560, FFN width 9,728,
+a full 151,936-row INT8 head in NZ layout, and graph batches of 1, 2, 4 or 8.
+Other shapes, multiple devices and missing kernel builds use native projections.
+
+The A3 profile uses 20 Cube cores and a 192 MiB L2 budget. On Ascend 910B (A2),
+the worker uses the Cube core count and L2 size reported by `torch_npu`. The A2
+path keeps native weights for projections that do not stream. It enables the
+attention projections after exact BF16 checks against the native projections in
+all supported batch sizes. It includes each MLP projection in the cache policy
+only if its reordered kernel also passes those checks. The startup log reports
+the selected device and L2 budget. Measure replay accuracy and throughput on the
+installed A2 runtime before relying on the optimization.
 
 The attention projection weights stream past L2. Before capturing each bucket,
 the worker estimates the space needed by the input projection, MLP, output
-scales and compact KV. It reserves 8 MiB for competing traffic in this
-192 MiB profile. Under pressure it can also stream the down projection or the
-larger gate/up matrix. The estimate cannot guarantee a hit rate. Near the
+scales and compact KV. It reserves 8 MiB for competing traffic. Under pressure
+it can also stream the down projection or the larger gate/up matrix. The estimate
+cannot guarantee a hit rate. Near the
 capacity boundary the extra gather can cost more than it saves.
 
-The worker keeps the original weights and about 360 MiB of extra packed
-decoder weights. It also allocates activation indices, graph storage and
-temporary packing buffers. To preserve BF16 results the MLP paths reorder
+The A3 path keeps the original weights and about 360 MiB of extra packed
+decoder weights. The A2 path packs only weights that may stream. Both allocate
+activation indices, graph storage and temporary packing buffers. To preserve
+BF16 results the MLP paths reorder
 both operands to follow the native K reduction order. The worker checks
 sample projections against the installed CANN kernels during setup. Treat
 the profile as specific to the tested layout and runtime. Check accuracy,

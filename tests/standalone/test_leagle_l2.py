@@ -27,7 +27,50 @@ def policy():
 def test_only_stream_an_extra_weight_when_it_frees_enough_space(policy, extra, expected):
     mib = 1024**2
     # 184 MiB plus an 8 MiB reserve. Streaming down frees 47.5 MiB.
-    assert policy._stream_extra((184 + extra) * mib, 95 * mib // 2, 95 * mib) == expected
+    profile = policy._DeviceProfile(20, 192 * mib, True)
+    assert policy._stream_extra((184 + extra) * mib, 95 * mib // 2, 95 * mib, profile, {"down", "gate"}) == expected
+
+
+@pytest.mark.parametrize(
+    ("name", "cores", "cache_mib", "expected"),
+    [
+        ("Ascend910B3", 20, 96, (20, 96, False)),
+        ("Ascend910B2", 24, 128, (24, 128, False)),
+        ("Ascend910_9372", 20, 0, (20, 192, True)),
+        ("Ascend910_9372", 24, 192, None),
+        ("Ascend910B3", 0, 96, None),
+        ("Ascend910B3", 20, 0, None),
+        ("Ascend950", 20, 192, None),
+    ],
+)
+def test_device_profile_uses_reported_a2_properties(policy, name, cores, cache_mib, expected):
+    mib = 1024**2
+    props = SimpleNamespace(cube_core_num=cores, L2_cache_size=cache_mib * mib)
+    profile = policy._device_profile(name, props)
+    if expected is None:
+        assert profile is None
+    else:
+        assert (profile.cube_cores, profile.l2_bytes // mib, profile.pack_cached_weights) == expected
+
+
+def test_a2_cache_policy_only_streams_validated_projections(policy):
+    mib = 1024**2
+    a2 = policy._DeviceProfile(24, 128 * mib, False)
+    a3 = policy._DeviceProfile(20, 192 * mib, True)
+    down_bytes, gate_bytes = 95 * mib // 2, 95 * mib
+    assert policy._stream_extra(160 * mib, down_bytes, gate_bytes, a2, {"down", "gate"}) == "down"
+    assert policy._stream_extra(160 * mib, down_bytes, gate_bytes, a2, {"gate"}) == "gate"
+    assert policy._stream_extra(160 * mib, down_bytes, gate_bytes, a2, set()) is None
+    assert policy._stream_extra(160 * mib, down_bytes, gate_bytes, a3, {"down", "gate"}) is None
+
+
+def test_a2_keeps_native_weights_when_core_count_cannot_fit_reordered_mlp(policy):
+    profile = policy._DeviceProfile(8, 96 * 1024**2, False)
+    weight = torch.empty(policy._SHAPES["down"], dtype=torch.bfloat16, device="meta")
+    projection = policy._Projection("down", weight, None, None, profile)
+    assert projection.packed is weight
+    assert projection.bypass is None
+    assert not projection.indices
 
 
 @pytest.mark.parametrize(("workers", "groups"), [(19, 10), (20, 19)])
@@ -70,7 +113,7 @@ def test_mode_leaves_unrelated_and_biased_projections_alone(policy):
     w = torch.randn(5, 4)
     bias = torch.randn(5)
     ref = F.linear(x, w, bias)
-    projection = SimpleNamespace(original=w, run=reject)
+    projection = SimpleNamespace(original=w, packed=w, run=reject)
     with policy._DraftLinears({"out": projection}, None, 3, None):
         assert torch.equal(F.linear(x, w, bias), ref)
         assert torch.equal(F.linear(x, w.clone()), x @ w.t())
