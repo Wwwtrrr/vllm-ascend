@@ -50,6 +50,28 @@ _ENTROPY_EPSILON = 1e-10
 
 
 @triton.jit
+def _unpack_residual_row(
+    packed, counts, offsets, slots, dense, N_STEPS: tl.constexpr,
+    K: tl.constexpr, WIDTH: tl.constexpr, VOCAB: tl.constexpr,
+):
+    # Only the first rejected position can enter residual sampling. Bonus
+    # positions and empty padded requests never need draft probabilities.
+    r = tl.program_id(0)
+    start = tl.load(offsets + r)
+    end = tl.load(offsets + r + 1)
+    step = tl.load(counts + r)
+    slot = tl.load(slots + r)
+    valid = (step >= 0) & (step < N_STEPS) & (start + step + 1 < end) & (slot >= 0)
+    j = tl.arange(0, WIDTH)
+    base = (slot * N_STEPS + step) * (2 * K)
+    ids = tl.load(packed + base + j, valid & (j < K), -1.0)
+    q = tl.load(packed + base + K + j, valid & (j < K), -float("inf"))
+    keep = (ids >= 0) & (ids < VOCAB) & (q > -float("inf"))
+    index = tl.where(keep, ids, 0.0).to(tl.int32)
+    tl.store(dense + slot * VOCAB + index, q, valid & keep)
+
+
+@triton.jit
 def _probabilistic_rejection_kernel(
     # [num_reqs, num_speculative_steps + 1]
     sampled_ptr,
@@ -107,10 +129,13 @@ def _probabilistic_rejection_kernel(
     PADDED_VOCAB_NUM_BLOCKS: tl.constexpr,
     HAS_DRAFT_LOGITS: tl.constexpr,
     SYNTHETIC_MODE: tl.constexpr,
+    ALLOW_EMPTY: tl.constexpr,
     USE_BLOCK_VERIFICATION: tl.constexpr,
     USE_ENTROPY_VERIFY: tl.constexpr,
     POSTERIOR_THRESHOLD: tl.constexpr,
     POSTERIOR_ALPHA: tl.constexpr,
+    COMPACT_K: tl.constexpr = 0,
+    COMPACT_WIDTH: tl.constexpr = 1,
 ):
     req_idx = tl.program_id(0)
     # Cast to int64 before pointer arithmetic: triton-ascend computes
@@ -120,6 +145,10 @@ def _probabilistic_rejection_kernel(
     start_idx = tl.load(cu_num_logits_ptr + req_idx).to(tl.int64)
     end_idx = tl.load(cu_num_logits_ptr + req_idx + 1)
     num_tokens = end_idx - start_idx
+    if ALLOW_EMPTY and num_tokens == 0:
+        # A fixed graph may include an empty request slot.
+        tl.store(rejected_steps_ptr + req_idx, 0)
+        return
     seed = tl.load(seed_ptr + req_state_idx)  # noqa: F841
     temp = tl.load(temp_ptr + req_state_idx).to(tl.float32)
 
@@ -234,7 +263,20 @@ def _probabilistic_rejection_kernel(
                 u_seed = tl.randint(seed, u_pos)
                 u = tl.max(tl.rand(u_seed, tl.arange(0, 1)).to(tl.float32), axis=0)
                 u = tl.maximum(u, _TL_RAND_MIN)
-                if HAS_DRAFT_LOGITS:
+                if COMPACT_K > 0:
+                    j = tl.arange(0, COMPACT_WIDTH)
+                    base = req_state_idx * draft_logits_stride_0 + i * draft_logits_stride_1
+                    ids = tl.load(draft_logits_ptr + base + j, j < COMPACT_K, -1.0)
+                    logq = tl.load(draft_logits_ptr + base + COMPACT_K + j, j < COMPACT_K, -float("inf"))
+                    match = ids == draft_sampled.to(tl.float32)
+                    draft_logit = tl.max(tl.where(match, logq, -float("inf")), 0)
+                    # The cache is already normalized. Account for finite
+                    # precision just as the dense path does when recomputing LSE.
+                    m = tl.max(logq, 0)
+                    safe = tl.where(m > -float("inf"), m, 0.0)
+                    draft_lse = safe + tl.log(tl.maximum(tl.sum(tl.exp(logq - safe), 0), 1.0))
+                    draft_log_prob = draft_logit - draft_lse
+                elif HAS_DRAFT_LOGITS:
                     draft_logit = tl.load(
                         draft_logits_ptr
                         + req_state_idx * draft_logits_stride_0
@@ -359,6 +401,7 @@ def rejection_sample(
     use_entropy_verify: bool | None = None,
     posterior_threshold: float = 0.95,
     posterior_alpha: float = 0.4,
+    active_reqs: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     # Upstream passes logits after applying sampling parameters. Resolve the
     # worker configuration here to keep its sampler and chunking flow unchanged.
@@ -409,6 +452,9 @@ def rejection_sample(
     num_reqs = cu_num_logits.shape[0] - 1
     num_logits, vocab_size = target_logits.shape
     has_draft_logits = draft_logits is not None
+    compact_k = getattr(draft_logits_cache, "compact_top_k", 0)
+    if compact_k and (use_block_verification or draft_logits.shape[-1] != compact_k * 2):
+        raise ValueError("Compact DSpark log-q requires standard rejection sampling.")
     draft_vocab_size = vocab_size
 
     # Both upstream kernels detect bonus rows using the total logit count.
@@ -421,7 +467,9 @@ def rejection_sample(
         draft_logits = target_logits.new_empty(1, 1, 1)
     else:
         draft_vocab_size = draft_logits.size(-1)
-        if vllm_version_is("0.34.0"):
+        if compact_k:
+            draft_vocab_size = vocab_size
+        elif vllm_version_is("0.34.0"):
             vocab_size = min(vocab_size, draft_vocab_size)
         else:
             assert draft_vocab_size <= vocab_size
@@ -463,7 +511,7 @@ def rejection_sample(
         vocab_size,
         stats_num_logits,
         BLOCK_SIZE=VOCAB_BLOCK_SIZE,
-        HAS_DRAFT_LOGITS=has_draft_logits,
+        HAS_DRAFT_LOGITS=has_draft_logits and not compact_k,
         # TODO: Remove this workaround after the Triton Ascend AutoBlockify
         # bug for max-with-index reductions is fixed.
         has_auto_blockify_blacklist_op=True,
@@ -599,12 +647,26 @@ def rejection_sample(
         PADDED_VOCAB_NUM_BLOCKS=padded_vocab_num_blocks,
         HAS_DRAFT_LOGITS=has_draft_logits,
         SYNTHETIC_MODE=synthetic_conditional_rates is not None,
+        ALLOW_EMPTY=active_reqs is not None,
+        COMPACT_K=compact_k,
+        COMPACT_WIDTH=triton.next_power_of_2(max(1, compact_k)),
         USE_BLOCK_VERIFICATION=use_block_verification,
         USE_ENTROPY_VERIFY=use_entropy_verify,
         POSTERIOR_THRESHOLD=posterior_threshold if use_entropy_verify else 1.0,
         POSTERIOR_ALPHA=posterior_alpha if use_entropy_verify else 0.0,
         num_warps=1,
     )
+
+    if compact_k:
+        # Reuse the regular, exact residual sampler with just one row per
+        # slot. Its speculative-position stride is zero by construction.
+        slots, steps, _ = draft_logits.shape
+        residual = draft_logits.new_full((slots, 1, vocab_size), -float("inf"))
+        _unpack_residual_row[(num_reqs,)](
+            draft_logits, num_sampled, cu_num_logits, idx_mapping, residual,
+            steps, compact_k, triton.next_power_of_2(compact_k), vocab_size,
+        )
+        draft_logits = residual.expand(slots, steps, vocab_size)
 
     # Resample the rejected/bonus tokens.
     resample(
@@ -623,5 +685,6 @@ def rejection_sample(
         has_draft_logits=has_draft_logits,
         cumulative_log_p=cumulative_log_p,
         use_block_verification=use_block_verification,
+        active_reqs=active_reqs,
     )
     return sampled, num_sampled

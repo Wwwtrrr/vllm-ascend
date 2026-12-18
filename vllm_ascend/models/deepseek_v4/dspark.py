@@ -403,6 +403,7 @@ class DeepseekV4DSparkModel(nn.Module):
 @support_torch_compile
 class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV2MixtureOfExperts, SupportsEagle3):
     draft_id_to_target_id = None
+    supports_hccl_greedy_sharding = True
     # Extend the target's checkpoint mapping with the DSpark-specific rename,
     # e.g. mtp.0.ffn.experts.7.w1.weight -> model.mtp.0.mlp.experts.7.gate_proj.weight.
     hf_to_vllm_mapper = AscendDeepseekV4ForCausalLM.hf_to_vllm_mapper | WeightsMapper(
@@ -465,6 +466,11 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV2MixtureOfExperts, Support
     def compute_draft_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         # Full-vocab draft: base logits, no d2t scatter.
         return self.compute_logits(hidden_states)
+
+    def compute_draft_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return self.logits_processor(
+            self.lm_head, self.model.norm(hidden_states), skip_gather=True
+        )
 
     def map_draft_to_target(self, draft_ids: torch.Tensor) -> torch.Tensor:
         return draft_ids  # full-vocab: draft ids are target ids

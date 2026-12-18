@@ -717,6 +717,19 @@ workloads. Gains can be limited when draft acceptance is already high.
 Check scheduled and admitted draft counts in DEBUG logs when diagnosing
 performance.
 
+For DSpark on Model Runner V2, `deepinfer_adaptive_verification: true` in
+`speculative_config` selects online latency correction and filtered
+probabilistic drafting. This path requires DP=1 and full decode ACLGraphs.
+Leave this flag off and keep `enable_adaptive_verification: true` to use
+standard adaptive verification.
+
+Set `deepinfer_separate_prefill_decode: true` in `speculative_config` to
+schedule prefill and decode in separate steps. The scheduler considers queued
+prefills every 70 or 100 decode steps, and immediately after a successful
+prefill if capacity is available. If admission fails, the same iteration can
+schedule decode. This option defaults to `false` and requires
+`deepinfer_adaptive_verification: true`.
+
 ##### Hybrid Gated DeltaNet Targets
 
 Adaptive verification on hybrid GDN targets requires triton-ascend and is

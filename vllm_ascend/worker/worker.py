@@ -192,6 +192,21 @@ def allow_v2_model_runner_without_triton() -> Iterator[None]:
 
 
 class NPUWorker(GPUWorker):
+    def get_dspark_sampling_aclgraph_stats(self) -> dict[str, int | bool]:
+        """Return worker-local target sampling capture and replay counters."""
+        runner = getattr(self, "model_runner", None)
+        sampler = getattr(runner, "rejection_sampler", None)
+        replay_stats = getattr(sampler, "replay_stats", None)
+        return replay_stats() if replay_stats is not None else {}
+
+    def set_dspark_sampling_aclgraph_verification(self, enabled: bool) -> None:
+        """Keep shadow verification outside the profiler's measured window."""
+        runner = getattr(self, "model_runner", None)
+        sampler = getattr(runner, "rejection_sampler", None)
+        update = getattr(sampler, "set_replay_verification", None)
+        if update is not None:
+            update(enabled)
+
     def __init__(
         self,
         vllm_config: VllmConfig,

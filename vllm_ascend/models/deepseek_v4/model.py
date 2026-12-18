@@ -1172,6 +1172,11 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
     ) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states, skip_gather=True)
 
+    def compute_greedy_token_ids(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return self.logits_processor.get_top_tokens(
+            self.lm_head, hidden_states, ignore_nan=True
+        )
+
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
         # Params for weights, fp8 weight scales, fp8 activation scales
         # (param_name, weight_name, expert_id, shard_id)

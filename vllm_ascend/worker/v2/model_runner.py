@@ -419,6 +419,7 @@ class NPUModelRunner(GPUModelRunner):
                     classifier.__class__ = type("ClassifierWithReshape", (ClassifierWithReshape, type(classifier)), {})
 
         expert_offload.initialize(self)
+        self._configure_dspark_sampling_graph()
 
         # In cudagraph modes the dumper must be started before graph capture so
         # that aclgraph capture/replay is instrumented (v1 parity: v1 starts
@@ -426,6 +427,39 @@ class NPUModelRunner(GPUModelRunner):
         if self.compilation_config.cudagraph_mode != CUDAGraphMode.NONE:
             self._start_dump_data()
         self.model_state.prompt_logprobs_worker = self.prompt_logprobs_worker
+
+    def _configure_dspark_sampling_graph(self) -> None:
+        spec = self.speculative_config
+        graph_mode = self.compilation_config.cudagraph_mode
+        if (
+            not self.ascend_config.ascend_compilation_config.enable_dspark_sampling_aclgraph
+            or self.model_config.enforce_eager
+            or graph_mode is None
+            or not graph_mode.has_full_cudagraphs()
+            or spec is None
+            or spec.method != "dspark"
+            or spec.rejection_sample_method != "standard"
+            or self.batch_sharder is not None
+            or lmhead_tp_enable()
+            or self.model_config.logits_processors
+            or self.vllm_config.watermark_config is not None
+        ):
+            return
+
+        from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
+
+        from .spec_decode.sampling_aclgraph import DSparkSamplingACLGraph
+
+        sampler = self.rejection_sampler
+        if type(sampler) is RejectionSampler:
+            self.rejection_sampler = DSparkSamplingACLGraph(
+                sampler.sampler, spec, self.device,
+                verify_replay=self.ascend_config.ascend_compilation_config.verify_dspark_sampling_aclgraph,
+                input_capacity=self.input_buffers.input_ids.numel(),
+                bucketed_probabilistic=(
+                    self.ascend_config.ascend_compilation_config.enable_dspark_bucketed_sampling_aclgraph
+                ),
+            )
 
     @runtime_guard_sample_tokens
     def sample_tokens(self, grammar_output):
@@ -1358,6 +1392,25 @@ class NPUModelRunner(GPUModelRunner):
         compute_logits the same row count — pad up to ``_lmhead_tp_max_num_logits()``
         and trim back; prompt_logprobs stays unsupported (same as V1)."""
         if not lmhead_tp_enable():
+            sampler = self.rejection_sampler
+            check_greedy = getattr(sampler, "can_verify_greedy", None)
+            greedy_tokens = getattr(self.model, "compute_greedy_token_ids", None)
+            if (
+                check_greedy is not None
+                and greedy_tokens is not None
+                and self.pcp_manager is None
+                and self.masked_token_ids is None
+                and grammar_output is None
+                and self.speculator is not None
+                and self.speculator.draft_logits is None
+                and check_greedy(input_batch)
+            ):
+                sample_hidden = hidden_states[input_batch.logits_indices]
+                output = sampler.verify_greedy_ids(greedy_tokens(sample_hidden), input_batch)
+                if sampler.verify_greedy and sampler._greedy_checks < 8:
+                    logits = self.model_state.compute_sample_logits(sample_hidden)
+                    sampler.check_greedy_result(output, logits, input_batch)
+                return output, output.num_sampled, output.num_rejected
             return super().sample(hidden_states, input_batch, grammar_output)
 
         num_logits = input_batch.logits_indices.shape[0]
@@ -1787,6 +1840,28 @@ class NPUModelRunner(GPUModelRunner):
         max_budget = min(len(scores), max(0, manager._max_total_logits - len(req_ids) * manager.num_bonus_tokens))
         accepted = np.concatenate(([0.0], np.cumsum(scores[:max_budget])))
         base_tokens = sum(non_draft.values())
+        if manager.online_costs is not None:
+            is_mixed = base_tokens != len(req_ids) or np.any(
+                manager.req_states.num_computed_tokens_np[slots]
+                < manager.req_states.prefill_len.np[slots]
+            )
+            if is_mixed:
+                logger.debug(
+                    "DeepInfer mixed verification: budget=%d/%d, base_tokens=%d",
+                    budget, max_budget, base_tokens,
+                )
+                return
+            _, costs = manager.online_costs.costs(
+                base_tokens, max_budget, len(req_ids)
+            )
+            if not costs.size:
+                return
+            logger.debug(
+                "DeepInfer verification: budget=%d/%d, base_tokens=%d, "
+                "step_ms(zero/full)=(%.6f, %.6f)",
+                budget, max_budget, base_tokens, costs[0], costs[-1],
+            )
+            return
         draft_cost, verify_cost = manager.cost_tables
         confidence_by_step = [
             float(confidence[valid[:, i], i].mean()) for i in range(confidence.shape[1]) if valid[:, i].any()

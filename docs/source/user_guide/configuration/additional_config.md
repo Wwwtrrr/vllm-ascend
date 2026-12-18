@@ -274,6 +274,10 @@ Design / ops (analysis branch): `docs/source/developer_guide/Design_Documents/ru
 | Name | Type | Default | Description |
 | ---- | ---- | ------- | ----------- |
 | `enable_npugraph_ex`               | bool | `True` | Whether to enable npugraph_ex backend.                                                 |
+| `enable_dspark_sampling_aclgraph` | bool | `False` | Capture target sampling and rejection together for eligible DSpark decode batches on Model Runner V2. Compatible greedy batches share captures by logits capacity, and other eligible batches use shape-specific captures. |
+| `dspark_draft_top_k_cap` | int or null | null | Enable bounded Top-K selection on the DeepInfer DSpark draft path. Choose 1 to 64. Every positive-temperature request must set Top-K within this limit. |
+| `dspark_compact_draft_cache` | bool | `False` | With `dspark_draft_top_k_cap` set, store token IDs and normalized log probabilities for bounded DSpark proposals. Requires the DeepInfer probability sampler, standard rejection, an unsharded cache, matching vocabularies and PCP=DCP=1. The residual sampler still needs temporary vocabulary rows. Measure separately for large K. |
+| `verify_dspark_sampling_aclgraph` | bool | `False` | Check selected replay outputs against eager sampling on identical inputs. Adds synchronization for diagnostics. |
 | `enable_static_kernel` | bool | `False` | Whether to enable static kernel. Suitable for scenarios where shape changes are minimal and some time is available for static kernel compilation. Works under both full-graph and piecewise cudagraph modes. |
 | `enable_super_kernel` | bool | Inherits `enable_static_kernel` | Whether to enable Super Kernel optimization. When omitted, it follows `enable_static_kernel`; set it explicitly to override that behavior. Super Kernel requires static kernel. |
 | `fuse_norm_quant`  | bool | `True` | Whether to enable fuse_norm_quant pass. |

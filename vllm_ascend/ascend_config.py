@@ -151,6 +151,14 @@ class AscendCompilationConfig:
     """
 
     enable_npugraph_ex: bool = True
+    enable_dspark_sampling_aclgraph: bool = False
+    enable_dspark_bucketed_sampling_aclgraph: bool = False
+    """Reuse Ascend sampling and verification graphs across temperature-one batches."""
+    dspark_draft_top_k_cap: int | None = Field(default=None, ge=1, le=64)
+    """Enable partial selection for DeepInfer draft requests within this Top-K bound."""
+    dspark_compact_draft_cache: bool = False
+    """Store bounded DSpark log-q by token ID instead of dense vocabulary rows."""
+    verify_dspark_sampling_aclgraph: bool = False
     enable_static_kernel: bool = False
     enable_super_kernel: bool = False
     fuse_norm_quant: bool = True

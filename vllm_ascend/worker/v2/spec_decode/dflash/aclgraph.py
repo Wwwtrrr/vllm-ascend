@@ -1,4 +1,4 @@
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 import torch
@@ -41,12 +41,17 @@ class DFlashAclGraphManager(AscendGraphManagerMixin, DFlashCudaGraphManager):
         cudagraph_mode: CUDAGraphMode,
         decode_query_lens: Mapping[int, int],
         speculator: Any = None,
+        decode_request_sizes: Sequence[int] | None = None,
     ):
+        graph_options = (
+            {} if decode_request_sizes is None else {"decode_request_sizes": decode_request_sizes}
+        )
         super().__init__(
             vllm_config,
             device,
             cudagraph_mode,
             decode_query_lens,
+            **graph_options,
         )
 
         # It is set by AscendDFlashSpeculator.init_cudagraph_manager after creation,
@@ -100,6 +105,8 @@ class DFlashAclGraphManager(AscendGraphManagerMixin, DFlashCudaGraphManager):
     def run_fullgraph(self, desc: BatchExecutionDescriptor) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         """Override run_fullgraph to update full graph params in run_fullgraph."""
         num_tokens = desc.num_tokens
+        if getattr(self.speculator, "_last_draft_query_rows", None) is not None:
+            self.speculator._last_draft_query_rows = num_tokens
         attn_backend = list(self.speculator.attn_backends.values())[0]
         if all(backend is AscendFlashAttentionBackend for backend in self.speculator.attn_backends.values()):
             # Length preparation and FlashAttn tiling run inside the graph,

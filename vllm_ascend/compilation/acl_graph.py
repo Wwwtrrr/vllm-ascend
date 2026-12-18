@@ -4,7 +4,7 @@
 import dataclasses
 import weakref
 from collections.abc import Callable
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from typing import Any
 from unittest.mock import patch
@@ -419,6 +419,17 @@ def update_draft_graph_params_workspaces(num_tokens: int, workspace: Any):
 
 def get_draft_graph_params():
     return _draft_graph_params
+
+
+@contextmanager
+def use_draft_graph_params(params: GraphParams | None):
+    """Bind the attention capture state for a draft graph family."""
+    global _draft_graph_params
+    previous, _draft_graph_params = _draft_graph_params, params
+    try:
+        yield
+    finally:
+        _draft_graph_params = previous
 
 
 _draft_graph_prefill_params: GraphParams | None = None

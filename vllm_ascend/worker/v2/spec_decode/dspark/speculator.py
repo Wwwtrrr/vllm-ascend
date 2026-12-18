@@ -15,13 +15,19 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 #
+from bisect import bisect_left
 from collections.abc import Mapping, Sequence
+from contextlib import contextmanager, nullcontext
 from typing import Any, cast
 
 import numpy as np
 import torch
 from vllm.config import VllmConfig, get_layers_from_vllm_config, set_current_vllm_config
-from vllm.config.compilation import CUDAGraphMode
+from vllm.config.compilation import (
+    CUDAGraphMode,
+    decode_cudagraph_capture_max_tokens,
+    decode_cudagraph_capture_shapes,
+)
 from vllm.distributed import get_dcp_group
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.v1.attention.backend import AttentionBackend
@@ -32,8 +38,10 @@ from vllm.v1.worker.gpu.spec_decode.dspark.speculator import (
 )
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import get_eagle3_aux_layers_from_config
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
 from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheBackend
+from vllm_ascend.compilation.acl_graph import get_draft_graph_params, use_draft_graph_params
 from vllm_ascend.core.kv_cache_compat import get_group_layout
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     DSparkContextChunk,
@@ -55,6 +63,10 @@ from vllm_ascend.worker.v2.spec_decode.draft_metadata import (
     active_draft_request_count,
     draft_metadata_request_count,
 )
+from vllm_ascend.worker.v2.spec_decode.dspark.draft_sampling import (
+    deepinfer_draft_logprobs_npu,
+    sample_compact_logq,
+)
 from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import LmheadTPDraftSamplingMixin
 from vllm_ascend.worker.v2.spec_decode.pcp_utils import (
     build_dspark_draft_config,
@@ -72,13 +84,81 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
     # override, upstream sampling logic untouched).
     _lmhead_tp_sample_draft_supported = True
 
+    def _init_draft_logits(self, target_model):
+        cap = self._deepinfer_draft_top_k_cap
+        if not (
+            self.use_deepinfer_sampling
+            and getattr(get_ascend_config().ascend_compilation_config, "dspark_compact_draft_cache", False)
+            and cap is not None
+            and 1 <= cap <= 64 and cap <= self.vocab_size < 2**20
+            and self.speculative_config.rejection_sample_method == "standard"
+            and not get_ascend_config().rejection_sampler_config.enable_entropy_verify
+            and self.draft_watermarker is None and not self.use_fp64_gumbel
+            and self._d2t_scatter_index is None
+            and self.vllm_config.parallel_config.prefill_context_parallel_size == 1
+            and not self.use_dcp
+        ):
+            return super()._init_draft_logits(target_model)
+        from vllm.logger import init_logger
+        from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
+
+        # Token IDs (exact in fp32) and normalized log-q share one fixed,
+        # slot-indexed arena across ACL graph replay and request reordering.
+        self.draft_logits = DraftLogitsCache(
+            self.max_num_reqs, self.num_speculative_steps, 2 * cap,
+            dtype=torch.float32, fill=-float("inf"), device=self.device,
+        )
+        self.draft_logits.compact_top_k = cap
+        init_logger(__name__).info("DSpark compact draft log-q enabled, K=%d", cap)
+
+    def _sample_logits(self, logits, idx_map, sample_pos, step, bias=None):
+        if not getattr(self.draft_logits, "compact_top_k", 0):
+            return super()._sample_logits(logits, idx_map, sample_pos, step, bias)
+        assert bias is None
+        self._maybe_predict_acceptance(logits, idx_map, self._step_cols[step])
+        return sample_compact_logq(
+            logits, idx_map, self.temperature, self._request_draft_top_k,
+            self._request_draft_top_p, self.seeds, sample_pos - 1,
+            self._step_cols[step], self.draft_logits.values,
+        )
+
+    def _draft_logprobs(
+        self, logits: torch.Tensor, idx_map: torch.Tensor
+    ) -> torch.Tensor:
+        return deepinfer_draft_logprobs_npu(
+            logits,
+            self.temperature[idx_map],
+            self._request_draft_top_k[idx_map],
+            self._request_draft_top_p[idx_map],
+            top_k_cap=self._deepinfer_draft_top_k_cap,
+        )
+
+    def prepare_propose(self, input_batch, num_sampled, num_rejected, sampler):
+        cap = self._deepinfer_draft_top_k_cap
+        if cap is not None:
+            idx = input_batch.idx_mapping_np[: input_batch.num_reqs]
+            states = sampler.sampling_states
+            limits = states.top_k.np[idx]
+            invalid = (states.temperature.np[idx] != 0.0) & ((limits < 1) | (limits > cap))
+            if np.any(invalid):
+                raise ValueError(
+                    f"DSpark partial selection requires positive-temperature Top-K "
+                    f"between 1 and the configured cap {cap}."
+                )
+        super().prepare_propose(input_batch, num_sampled, num_rejected, sampler)
+
     def supports_batch_sharded_draft_logits(self) -> bool:
         # NPU draft-logits kernels index the cache by request state.
         return False
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
+        target_parallel = vllm_config.parallel_config
         vllm_config = build_dspark_draft_config(vllm_config)
         super().__init__(vllm_config, device)
+        self._deepinfer_draft_top_k_cap = None
+        if self.use_deepinfer_sampling:
+            config = get_ascend_config().ascend_compilation_config
+            self._deepinfer_draft_top_k_cap = config.dspark_draft_top_k_cap
         self._lmhead_tp_validate_draft_sampling()
         self.input_batch: InputBatch | None = None
         self._draft_metadata_num_reqs: int | None = None
@@ -86,6 +166,50 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         self.use_flashmla: bool = False
         self.use_a3_mla_sink: bool = False
         self._init_dcp()
+        self.last_proposed_width: int | None = None
+        self._width_batches: dict[int, int] = {}
+        self._width_query_rows: dict[int, int] = {}
+        self._width_padded_rows: dict[int, int] = {}
+        self._width_decisions: dict[str, int] = {}
+        self._reference_draft_sizes: list[int] = []
+        self._reference_padded_rows: dict[int, int] = {}
+        self._last_draft_query_rows: int | None = None
+        self._short_steps_remaining = 0
+        self.short_draft_recommended = False
+        self._short_graph_manager = None
+        self._short_graph_params = None
+        self._short_width = self.speculative_config.deepinfer_min_draft_width
+        if self._short_width is not None:
+            parallel = target_parallel
+            if (
+                not self.use_deepinfer
+                or self.use_draft_logits
+                or not self.sample_from_anchor
+                or self.context_kv_only
+                or vllm_config.scheduler_config.async_scheduling
+                or self._draft_topk is not None
+                or self.speculative_config.deepinfer_shard_greedy_drafts
+                or self.speculative_config.deepinfer_fuse_greedy_draft_bias
+                or parallel.data_parallel_size != 1
+                or parallel.pipeline_parallel_size != 1
+                or parallel.prefill_context_parallel_size != 1
+                or self.use_dcp
+                or lmhead_tp_enable()
+                or embedding_tp_enable()
+                or not 1 <= self._short_width < self.num_speculative_steps
+            ):
+                raise ValueError(
+                    "Short DSpark drafts require synchronous greedy DeepInfer "
+                    "with standard TP vocabulary sharding and DP=PP=PCP=DCP=1."
+                )
+            self._short_anchor_idx = (
+                torch.arange(self.max_num_reqs, dtype=torch.int64, device=device) * self._short_width
+            )
+        if self.use_deepinfer and self.use_dcp:
+            raise ValueError(
+                "DeepInfer-style DSpark verification on Ascend requires "
+                "decode_context_parallel_size=1."
+            )
 
     def _init_dcp(self) -> None:
         self.use_dcp = self.attn_vllm_config.parallel_config.decode_context_parallel_size > 1
@@ -163,6 +287,83 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         # It needs this speculator to update full-graph params, so set it here.
         self.query_cudagraph_manager.speculator = self
         self.query_cudagraph_manager.update_stream = self.update_stream
+        if self.speculative_config.deepinfer_draft_graph_request_stride is not None:
+            compilation = self.vllm_config.compilation_config
+            self._reference_draft_sizes = sorted(
+                n for n, _ in decode_cudagraph_capture_shapes(
+                    compilation.decode_cudagraph_capture_request_sizes or (),
+                    {self.num_query_per_req: self.max_num_reqs},
+                    decode_cudagraph_capture_max_tokens(compilation),
+                )
+            )
+        if self._short_width is not None:
+            with use_draft_graph_params(None):
+                self._short_graph_manager = DFlashAclGraphManager(
+                    self.vllm_config, self.device, self.query_cudagraph_manager.cudagraph_mode,
+                    {self._short_width: self.max_num_reqs}, speculator=self,
+                )
+                self._short_graph_manager.update_stream = self.update_stream
+                self._short_graph_params = get_draft_graph_params()
+
+    @contextmanager
+    def _use_short_draft(self):
+        width = self._short_width
+        assert width is not None and self._short_graph_manager is not None
+        original = (
+            self.num_speculative_steps, self.num_query_per_req, self._anchor_idx,
+            self.draft_tokens, self.draft_token_confidence_probs, self.query_cudagraph_manager,
+        )
+        self.num_speculative_steps = self.num_query_per_req = width
+        self._anchor_idx = self._short_anchor_idx
+        self.draft_tokens = self.draft_tokens[:, :width]
+        self.draft_token_confidence_probs = self.draft_token_confidence_probs[:, :width]
+        self.query_cudagraph_manager = self._short_graph_manager
+        try:
+            with use_draft_graph_params(self._short_graph_params):
+                yield
+        finally:
+            (
+                self.num_speculative_steps, self.num_query_per_req, self._anchor_idx,
+                self.draft_tokens, self.draft_token_confidence_probs, self.query_cudagraph_manager,
+            ) = original
+
+    def capture(self) -> None:
+        super().capture()
+        if self._short_graph_manager is not None and self._short_graph_manager.needs_capture():
+            with self._use_short_draft():
+                super().capture()
+
+    def _choose_proposal_width(self, batch: InputBatch) -> int:
+        width = self._short_width
+        assert width is not None
+        offered = batch.num_draft_tokens_per_req
+        if offered is None or batch.has_structured_output_reqs:
+            self._short_steps_remaining = 0
+            return self.num_speculative_steps
+        active = np.count_nonzero(offered >= width)
+        if active < 8:
+            self._short_steps_remaining = 0
+            return self.num_speculative_steps
+        if self._short_steps_remaining:
+            self._short_steps_remaining -= 1
+            return width
+        # Re-evaluate demand after periodically offering the full block again.
+        if np.any(offered > width):
+            reason = "low_suffix_demand" if self.short_draft_recommended else "retain_wide"
+            self._width_decisions[reason] = self._width_decisions.get(reason, 0) + 1
+            if self.short_draft_recommended:
+                self._short_steps_remaining = 2
+                return width
+        return self.num_speculative_steps
+
+    def draft_width_stats(self) -> dict[str, dict[int, int] | dict[str, int]]:
+        return {
+            "batches": self._width_batches.copy(),
+            "query_rows": self._width_query_rows.copy(),
+            "padded_query_rows": self._width_padded_rows.copy(),
+            "wide_probe_decisions": self._width_decisions.copy(),
+            "reference_padded_query_rows": self._reference_padded_rows.copy(),
+        }
 
     @torch.inference_mode()
     def get_draft_context_group_layout(self) -> tuple[tuple[int, ...], tuple[int, ...], dict[int, int]]:
@@ -489,7 +690,19 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         if dummy_run and sync_state is not None:
             num_draft_reqs = min(num_draft_reqs, sync_state.num_reqs)
         is_prefilling = torch.from_numpy(self.input_batch.is_prefilling_np)
+        adaptive_width = self._short_graph_manager is not None
+        track_width = (
+            not dummy_run
+            and not is_profile
+            and (adaptive_width or self.speculative_config.deepinfer_draft_graph_request_stride is not None)
+        )
+        depth = self.num_speculative_steps
+        if adaptive_width and track_width and num_speculative_tokens in (None, depth):
+            depth = self._choose_proposal_width(input_batch)
+        use_short = depth != self.num_speculative_steps
+        self._last_draft_query_rows = num_draft_reqs * depth if track_width else None
         with (
+            self._use_short_draft() if use_short else nullcontext(),
             draft_metadata_request_count(self, num_draft_reqs),
             build_attn_metadata_wrapper(),
             build_attn_metadata_factory(
@@ -516,6 +729,33 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
                 skip_attn_for_dummy_run,
                 mm_inputs,
                 is_profile=is_profile,
-                num_speculative_tokens=num_speculative_tokens,
+                num_speculative_tokens=depth if use_short else num_speculative_tokens,
             )
+        if use_short:
+            self.draft_tokens[:num_draft_reqs, depth:].fill_(-1)
+            # An unproposed suffix has no measured confidence, like a new request.
+            self.draft_token_confidence_probs[:num_draft_reqs, depth:].fill_(1.0)
+            draft_tokens = self.draft_tokens[:num_draft_reqs]
+        if track_width:
+            if adaptive_width:
+                self.last_proposed_width = 0 if num_speculative_tokens == 0 else depth
+            if num_speculative_tokens != 0:
+                self._width_batches[depth] = self._width_batches.get(depth, 0) + 1
+                self._width_query_rows[depth] = (
+                    self._width_query_rows.get(depth, 0) + num_draft_reqs * depth
+                )
+                assert self._last_draft_query_rows is not None
+                self._width_padded_rows[depth] = (
+                    self._width_padded_rows.get(depth, 0) + self._last_draft_query_rows
+                )
+                if self._reference_draft_sizes and not use_short:
+                    index = bisect_left(self._reference_draft_sizes, num_draft_reqs)
+                    reference_reqs = (
+                        self._reference_draft_sizes[index]
+                        if index < len(self._reference_draft_sizes)
+                        else num_draft_reqs
+                    )
+                    self._reference_padded_rows[depth] = (
+                        self._reference_padded_rows.get(depth, 0) + reference_reqs * depth
+                    )
         return draft_tokens
