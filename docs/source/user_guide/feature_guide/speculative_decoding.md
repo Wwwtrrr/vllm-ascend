@@ -434,6 +434,16 @@ The following code configures vLLM Ascend to use speculative decoding where prop
       --speculative-config '{"method": "dspark", "model": "deepseek-ai/dspark_qwen3_8b_block7", "num_speculative_tokens": 7, "enforce_eager": true}'
     ```
 
+### W8A8 draft LM head for Qwen3 DSpark
+
+Set `additional_config={"dspark_lm_head_quantization": "w8a8"}` in `LLM`, or pass
+`--additional-config '{"dspark_lm_head_quantization":"w8a8"}'` when serving.
+The option defaults to disabled and requires a BF16 source LM head. The engine
+quantizes the draft's base vocabulary projection at startup. DSpark applies its
+Markov bias and samples from the resulting logits as usual. Target verification
+uses its original LM head. Compare acceptance length and TPOT against the BF16
+run with the same prompts and speculative token count.
+
 ### Adaptive verification
 
 Adaptive verification lets DSpark choose how many draft tokens to verify for

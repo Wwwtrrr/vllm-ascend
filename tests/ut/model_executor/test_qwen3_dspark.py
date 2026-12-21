@@ -27,10 +27,12 @@ import pytest
 import torch
 from safetensors.torch import save_file
 from torch import nn
+from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
 
 import vllm_ascend.models.qwen3_dspark as qwen3_dspark
 from vllm_ascend.models import qwen3_dflash2
 from vllm_ascend.models.qwen3_dflash2 import DFlash2Qwen3ForCausalLM
+from vllm_ascend.ops.vocab_parallel_embedding import AscendLogitsProcessor, VocabParallelMode
 
 
 class TestQwen3DSparkWeightLoading:
@@ -51,7 +53,7 @@ class TestQwen3DSparkWeightLoading:
         model.model.fc.weight.data.copy_(fc_weight)
         embed_before = model.model.embed_tokens.weight.detach().clone()
         head_before = model.lm_head.weight.detach().clone()
-        config = SimpleNamespace(model_config=SimpleNamespace(hf_text_config=SimpleNamespace()))
+        config = SimpleNamespace(model_config=SimpleNamespace(hf_text_config=SimpleNamespace()), additional_config={})
         with (
             patch.object(qwen3_dspark, "get_rotation_path", return_value="quarot.safetensors"),
             patch.object(qwen3_dspark, "get_rotation_matrix", return_value=rotation_matrix) as rotation_loader,
@@ -61,6 +63,53 @@ class TestQwen3DSparkWeightLoading:
         torch.testing.assert_close(model.model.fc.weight, fc_weight @ rotation_matrix)
         torch.testing.assert_close(model.model.embed_tokens.weight, embed_before)
         torch.testing.assert_close(model.lm_head.weight, head_before)
+
+
+def test_w8a8_draft_projection_preserves_shared_target_head_and_vocab_gather(monkeypatch):
+    target_head = nn.Linear(32, 64, bias=False, dtype=torch.bfloat16)
+    target_head.quant_method = UnquantizedEmbeddingMethod()
+    target_head.tp_size = 2
+    target_head.parallel_mode = VocabParallelMode.STANDARD
+    target_head.shard_indices = object()
+    target_weight = target_head.weight.detach().clone()
+    draft_cls = qwen3_dspark.AscendQwen3DSparkForCausalLM
+    draft = draft_cls.__new__(draft_cls)
+    nn.Module.__init__(draft)
+    draft.model = nn.Module()
+    draft.model.fc = nn.Identity()
+    draft.lm_head = target_head
+
+    processor = AscendLogitsProcessor.__new__(AscendLogitsProcessor)
+    nn.Module.__init__(processor)
+    processor.head_dtype = torch.bfloat16
+    processor.logits_as_input = False
+    processor.org_vocab_size = 120
+    processor.scale = 0.5
+    processor.soft_cap = None
+    processor._gather_logits = lambda logits: torch.cat((logits, logits + 1), dim=-1)
+    draft.logits_processor = processor
+    monkeypatch.setattr(qwen3_dspark, "align_draft_weights", lambda *_: None)
+
+    projected = []
+
+    class FakeInt8Projection(nn.Module):
+        def __init__(self, weight):
+            super().__init__()
+            torch.testing.assert_close(weight, target_weight)
+
+        def forward(self, hidden_states):
+            projected.append(hidden_states.shape)
+            return hidden_states.new_ones((hidden_states.shape[0], 64))
+
+    monkeypatch.setattr(qwen3_dspark, "AscendLEagleInt8Head", FakeInt8Projection)
+    draft.post_process(SimpleNamespace(additional_config={"dspark_lm_head_quantization": "w8a8"}))
+    hidden = torch.zeros(7, 32, dtype=torch.bfloat16)
+    expected = torch.cat((hidden.new_full((7, 64), 0.5), hidden.new_ones((7, 56))), dim=-1)
+    torch.testing.assert_close(draft.compute_draft_logits(hidden), expected)
+    assert projected == [hidden.shape]
+    assert draft.lm_head is not target_head
+    assert isinstance(target_head.quant_method, UnquantizedEmbeddingMethod)
+    torch.testing.assert_close(target_head.weight, target_weight)
 
 
 @pytest.mark.parametrize("model_cls", [qwen3_dspark.AscendQwen3DSparkForCausalLM, DFlash2Qwen3ForCausalLM])
@@ -99,7 +148,8 @@ def test_quarot_loads_missing_target_vocab_shards(tmp_path, model_cls) -> None:
         return layer
 
     config = SimpleNamespace(
-        model_config=SimpleNamespace(model=str(tmp_path), hf_text_config=SimpleNamespace(vocab_size=4, hidden_size=2))
+        model_config=SimpleNamespace(model=str(tmp_path), hf_text_config=SimpleNamespace(vocab_size=4, hidden_size=2)),
+        additional_config={},
     )
     with (
         patch.object(qwen3_dspark, "get_rotation_path", return_value=rotation_path),

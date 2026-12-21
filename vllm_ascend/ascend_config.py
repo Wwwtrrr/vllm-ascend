@@ -432,6 +432,7 @@ class AscendConfig:
             "enable_pcp_o_proj_weight_sharding": true,
             "enable_pcp_embedding_lmhead_weight_sharding": true,
             "draft_window_size": null,
+            "dspark_lm_head_quantization": null,
             "mix_placement": false,
             "pa_shape_list": [],
             "mega_moe_max_tokens": 65536,
@@ -580,6 +581,7 @@ class AscendConfig:
     enable_pcp_o_proj_weight_sharding: bool = True
     enable_pcp_embedding_lmhead_weight_sharding: bool = True
     draft_window_size: int | None = None
+    dspark_lm_head_quantization: Literal["w8a8"] | None = None
     mix_placement: bool = False
     # When non-zero, force the MC2 combine stage's comm quant_mode to this
     # value (e.g. 4 = MXFP float8_e4m3 communication quantization) regardless of the
@@ -680,6 +682,16 @@ class AscendConfig:
     # the max_num_batched_tokens that sequence-parallel writeback corrected).
     def derive_and_validate(self, vllm_config: VllmConfig) -> AscendConfig:
         vc = vllm_config
+        if self.dspark_lm_head_quantization is not None:
+            spec_config = vc.speculative_config
+            draft_config = spec_config.draft_model_config if spec_config is not None else None
+            if (
+                spec_config is None
+                or not spec_config.use_dspark()
+                or draft_config is None
+                or not {"Qwen3DSparkModel", "Qwen3OmniDSparkModel"}.intersection(draft_config.architectures)
+            ):
+                raise ValueError("additional_config.dspark_lm_head_quantization requires a Qwen3 DSpark draft model.")
         engram_config = getattr(vc, "engram_config", None)
         if (
             engram_config is not None
