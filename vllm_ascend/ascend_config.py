@@ -527,6 +527,7 @@ class AscendConfig:
             "enable_force_eplb": false,
             "enable_pcp_o_proj_weight_sharding": true,
             "enable_pcp_embedding_lmhead_weight_sharding": true,
+            "dspark_lm_head_quantization": null,
             "mix_placement": false,
             "pa_shape_list": [],
             "mega_moe_max_tokens": 0,
@@ -672,6 +673,7 @@ class AscendConfig:
     enable_force_eplb: bool = False
     enable_pcp_o_proj_weight_sharding: bool = True
     enable_pcp_embedding_lmhead_weight_sharding: bool = True
+    dspark_lm_head_quantization: Literal["w8a8"] | None = None
     mix_placement: bool = False
     # When non-zero, force the MC2 combine stage's comm quant_mode to this
     # value (e.g. 4 = MXFP float8_e4m3 communication quantization) regardless of the
@@ -793,6 +795,21 @@ class AscendConfig:
     # pydantic after-validator). Preserves the original __init__ ordering —
     def derive_and_validate(self, vllm_config: VllmConfig) -> AscendConfig:
         vc = vllm_config
+        if self.dspark_lm_head_quantization is not None:
+            spec = vc.speculative_config
+            draft = spec.draft_model_config if spec is not None else None
+            if (
+                spec is None
+                or not spec.use_dspark()
+                or draft is None
+                or not {"Qwen3DSparkModel", "Qwen3OmniDSparkModel"}.intersection(draft.architectures or ())
+            ):
+                raise ValueError("additional_config.dspark_lm_head_quantization requires a Qwen3 DSpark draft model.")
+            if spec.draft_lm_head_quantization is not None:
+                raise ValueError(
+                    "additional_config.dspark_lm_head_quantization is incompatible with "
+                    "speculative_config.draft_lm_head_quantization."
+                )
         if self.shared_engram is not None and self.shared_engram.backend in ("a2", "a5"):
             if getattr(vc, "shutdown_timeout", 0) <= 0:
                 raise ValueError("shared_engram requires --shutdown-timeout > 0 to retire reader leases")

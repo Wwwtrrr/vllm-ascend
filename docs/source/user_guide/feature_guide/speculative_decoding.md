@@ -541,6 +541,17 @@ for a BF16 draft.
       --speculative-config '{"method": "dspark", "model": "deepseek-ai/dspark_qwen3_8b_block7", "num_speculative_tokens": 7, "enforce_eager": true}'
     ```
 
+### W8A8 draft LM head for Qwen3 DSpark
+
+To try W8A8 with `method="dspark"`, set
+`additional_config={"dspark_lm_head_quantization": "w8a8"}` in `LLM`, or pass
+`--additional-config '{"dspark_lm_head_quantization":"w8a8"}'` when serving.
+The option defaults to `null` and requires a BF16 source LM head. The engine
+creates a private INT8 projection for the draft at startup. DSpark applies its
+Markov bias to the resulting logits, and the target verifies proposals with
+its own LM head. Use the same prompts and speculative token count when comparing
+acceptance length and TPOT with BF16.
+
 ### Adaptive verification
 
 Adaptive verification lets DSpark choose how many draft tokens to verify for

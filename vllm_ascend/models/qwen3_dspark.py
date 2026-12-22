@@ -1,14 +1,24 @@
 import torch
 from vllm.config import VllmConfig
 from vllm.distributed import get_pp_group
-from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead, VocabParallelEmbedding
+from vllm.logger import init_logger
+from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+from vllm.model_executor.layers.vocab_parallel_embedding import (
+    ParallelLMHead,
+    UnquantizedEmbeddingMethod,
+    VocabParallelEmbedding,
+)
 from vllm.model_executor.models.qwen3_dspark import Qwen3DSparkForCausalLM
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.models.llama_eagle3 import load_quarot_target_layer
 from vllm_ascend.utils import (
     get_rotation_matrix,
     get_rotation_path,
 )
+from vllm_ascend.worker.v2.spec_decode.leagle_quant import AscendLEagleInt8Head
+
+logger = init_logger(__name__)
 
 TARGET_EMBED_WEIGHT_NAMES = (
     "language_model.model.embed_tokens.weight",
@@ -74,6 +84,31 @@ def align_draft_weights(model, projection, vllm_config):
         setattr(model, own_flag, True)
 
 
+class _DSparkW8A8Method:
+    @staticmethod
+    def apply(
+        layer: "_DSparkW8A8LMHead", hidden_states: torch.Tensor, bias: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        logits = layer.projection(hidden_states)
+        return logits if bias is None else logits + bias
+
+
+class _DSparkW8A8LMHead(torch.nn.Module):
+    """Run W8A8 through the existing vocab-parallel logits processor."""
+
+    def __init__(self, source: VocabParallelEmbedding) -> None:
+        super().__init__()
+        if not isinstance(source.quant_method, (UnquantizedEmbeddingMethod, UnquantizedLinearMethod)):
+            raise ValueError("DSpark W8A8 requires an unquantized BF16 source LM head.")
+        if source.weight.dtype != torch.bfloat16:
+            raise ValueError("DSpark W8A8 requires a BF16 source LM head.")
+        self.projection = AscendLEagleInt8Head(source.weight)
+        self.quant_method = _DSparkW8A8Method()
+        self.tp_size = source.tp_size
+        self.shard_indices = source.shard_indices
+        self.parallel_mode = getattr(source, "parallel_mode", None)
+
+
 class AscendQwen3DSparkForCausalLM(Qwen3DSparkForCausalLM):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__(vllm_config=vllm_config, prefix=prefix)
@@ -103,3 +138,9 @@ class AscendQwen3DSparkForCausalLM(Qwen3DSparkForCausalLM):
 
     def post_process(self, vllm_config: VllmConfig) -> None:
         align_draft_weights(self, self.model.fc, vllm_config)
+        if get_ascend_config().dspark_lm_head_quantization == "w8a8":
+            if self.logits_processor.head_dtype not in (None, torch.bfloat16):
+                raise ValueError("DSpark W8A8 requires BF16 logits projection.")
+            # Replace only the draft's reference after sharing and rotation.
+            self.lm_head = _DSparkW8A8LMHead(self.lm_head)
+            logger.info("Enabled W8A8 for the DSpark draft LM head.")

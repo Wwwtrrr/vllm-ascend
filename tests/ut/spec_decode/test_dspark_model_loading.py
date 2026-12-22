@@ -90,6 +90,7 @@ def test_post_process_aligns_weights_without_modifying_target(
     monkeypatch.setattr(qwen3_dspark, "get_rotation_path", lambda received: "/rotation" if rotated else None)
     monkeypatch.setattr(qwen3_dflash2, "get_rotation_path", lambda received: "/rotation" if rotated else None)
     monkeypatch.setattr(qwen3_dspark, "get_pp_group", lambda: SimpleNamespace(world_size=pp_size))
+    monkeypatch.setattr(qwen3_dspark, "get_ascend_config", lambda: SimpleNamespace(dspark_lm_head_quantization=None))
     loader = MagicMock(return_value=rotation)
     monkeypatch.setattr(qwen3_dspark, "get_rotation_matrix", loader)
     created = []

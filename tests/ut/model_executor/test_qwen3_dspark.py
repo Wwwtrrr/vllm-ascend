@@ -21,16 +21,25 @@ from __future__ import annotations
 
 import json
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
 from safetensors.torch import save_file
 from torch import nn
+from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
 
 import vllm_ascend.models.qwen3_dspark as qwen3_dspark
 from vllm_ascend.models import qwen3_dflash2
 from vllm_ascend.models.qwen3_dflash2 import DFlash2Qwen3ForCausalLM
+from vllm_ascend.ops.vocab_parallel_embedding import AscendLogitsProcessor, VocabParallelMode
+
+
+@pytest.fixture(autouse=True)
+def ascend_dspark_config(monkeypatch):
+    config = SimpleNamespace(dspark_lm_head_quantization=None)
+    monkeypatch.setattr(qwen3_dspark, "get_ascend_config", lambda: config)
+    return config
 
 
 class TestQwen3DSparkWeightLoading:
@@ -61,6 +70,54 @@ class TestQwen3DSparkWeightLoading:
         torch.testing.assert_close(model.model.fc.weight, fc_weight @ rotation_matrix)
         torch.testing.assert_close(model.model.embed_tokens.weight, embed_before)
         torch.testing.assert_close(model.lm_head.weight, head_before)
+
+
+def test_w8a8_uses_private_head_for_local_and_gathered_logits(monkeypatch, ascend_dspark_config):
+    target_head = nn.Linear(32, 64, bias=False, dtype=torch.bfloat16)
+    target_head.quant_method = UnquantizedEmbeddingMethod()
+    target_head.tp_size = 2
+    target_head.parallel_mode = VocabParallelMode.STANDARD
+    target_head.shard_indices = object()
+    target_weight = target_head.weight.detach().clone()
+    draft_cls = qwen3_dspark.AscendQwen3DSparkForCausalLM
+    draft = draft_cls.__new__(draft_cls)
+    nn.Module.__init__(draft)
+    draft.model = nn.Module()
+    draft.model.fc = nn.Identity()
+    draft.lm_head = target_head
+
+    processor = AscendLogitsProcessor.__new__(AscendLogitsProcessor)
+    nn.Module.__init__(processor)
+    processor.head_dtype = torch.bfloat16
+    processor.logits_as_input = False
+    processor.org_vocab_size = 120
+    processor.scale = 0.5
+    processor.soft_cap = None
+    processor._gather_logits = MagicMock(side_effect=lambda logits: torch.cat((logits, logits + 1), dim=-1))
+    draft.logits_processor = processor
+    monkeypatch.setattr(qwen3_dspark, "align_draft_weights", lambda *_: None)
+
+    class FakeInt8Projection(nn.Module):
+        def __init__(self, weight):
+            super().__init__()
+            torch.testing.assert_close(weight, target_weight)
+
+        def forward(self, hidden_states):
+            return hidden_states.new_ones((hidden_states.shape[0], 64))
+
+    monkeypatch.setattr(qwen3_dspark, "AscendLEagleInt8Head", FakeInt8Projection)
+    ascend_dspark_config.dspark_lm_head_quantization = "w8a8"
+    draft.post_process(SimpleNamespace())
+    hidden = torch.zeros(7, 32, dtype=torch.bfloat16)
+    local = hidden.new_full((7, 64), 0.5)
+    torch.testing.assert_close(draft.compute_draft_logits_local(hidden), local)
+    processor._gather_logits.assert_not_called()
+    expected = torch.cat((local, hidden.new_ones((7, 56))), dim=-1)
+    torch.testing.assert_close(draft.compute_draft_logits(hidden), expected)
+    processor._gather_logits.assert_called_once()
+    assert draft.lm_head is not target_head
+    assert isinstance(target_head.quant_method, UnquantizedEmbeddingMethod)
+    torch.testing.assert_close(target_head.weight, target_weight)
 
 
 @pytest.mark.parametrize(
