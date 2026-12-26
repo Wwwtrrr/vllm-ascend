@@ -346,7 +346,7 @@ The option defaults to `False`. It can be combined with the target FA3 and
 target-input options above.
 
 The experiment requires a standard V2 worker with a LEAGLE FULL draft graph,
-TP=1, 15 speculative tokens, a single Qwen3-4B draft layer visited once per
+TP=1, 7 or 15 speculative tokens, a single Qwen3-4B draft layer visited once per
 token, and a full 151,936-row W8A8 head in NZ layout. Use BF16 decoder
 projections and enable fused projections, context KV reuse, and static draft
 KV. Supported graph batches are 1, 2, 4 and 8. The worker uses native
@@ -367,7 +367,11 @@ hashes between runs.
 ```bash
 for mode in --no-l2 --l2; do
   VLLM_USE_V2_MODEL_RUNNER=1 python benchmarks/leagle/benchmark_leagle_l2.py \
-    "$mode" --model /path/to/Qwen3-4B --draft /path/to/LEAGLE \
+    "$mode" --steps 7 --model /path/to/Qwen3-4B --draft /path/to/LEAGLE \
     --prompts /path/to/prompts.json --output "leagle-${mode#--}.json"
 done
 ```
+
+At 7 draft steps, the target decode width is 8 tokens per request. For
+BS=1 with a manually configured target graph, include capture size 8.
+Use `--steps 15` to compare the 15-step profile on the same device.

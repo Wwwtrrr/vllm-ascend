@@ -105,8 +105,10 @@ def test_tensor_parallel_falls_back_before_loading_kernel(policy):
     assert policy.maybe_enable_l2(state) is state
 
 
-@pytest.mark.parametrize("num_loops,steps,expected", [(1, 15, True), (2, 15, False), (1, 7, False)])
-def test_fa3_draft_eligibility_uses_whole_decoder_loop_count(policy, num_loops, steps, expected):
+@pytest.mark.parametrize(
+    "num_loops,steps,expected", [(1, 7, True), (1, 15, True), (2, 7, False), (2, 15, False), (1, 8, False)]
+)
+def test_fa3_draft_eligibility_uses_loop_count_and_supported_width(policy, num_loops, steps, expected):
     device = SimpleNamespace(type="npu")
 
     def weight(name):
@@ -140,6 +142,28 @@ def test_fa3_draft_eligibility_uses_whole_decoder_loop_count(policy, num_loops, 
         options=SimpleNamespace(reuse_context_kv=True, static_draft_kv=True, fused_projections=True),
     )
     assert policy._eligible(state) is expected
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize("steps", [7, 15])
+def test_l2_rollout_budget_includes_configured_draft_steps(policy, monkeypatch, steps):
+    runner = policy._CaptureExecution.__new__(policy._CaptureExecution)
+    runner.execution = SimpleNamespace(tokens=steps, rollout_forward=lambda batch, capacity: (batch, capacity))
+    runner.fixed_bytes = 1024
+    runner.kv_bytes_per_token = 4096
+    runner.bytes = {"down": 1024, "gate": 2048}
+    runner.profile = None
+    runner.streamable = set()
+    runner.projections = {}
+    runner.ops = None
+    budgets = []
+
+    def record_budget(working_bytes, *_):
+        budgets.append(working_bytes)
+
+    monkeypatch.setattr(policy, "_stream_extra", record_budget)
+    assert runner.rollout_forward(2, 256) == (2, 256)
+    assert budgets == [1024 + 4096 * 2 * (256 + steps)]
 
 
 def test_mode_leaves_unrelated_and_biased_projections_alone(policy):

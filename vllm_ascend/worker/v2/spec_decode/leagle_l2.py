@@ -21,7 +21,7 @@ _MIB = 1 << 20
 _A3_L2_BYTES = 192 * _MIB
 _RESERVE = 8 * _MIB
 _ROWS = (1, 2, 4, 8)
-_STEPS = 15
+_SUPPORTED_STEPS = (7, 15)
 _A3_CORES = 20
 _HEAD = (2560, 151936)
 _ATTENTION_PROJECTIONS = ("qkv", "out")
@@ -99,7 +99,7 @@ def _eligible(state):
         model.tp.size != 1
         or len(model.layers) != 1
         or model.num_loops != 1
-        or state.tokens != _STEPS
+        or state.tokens not in _SUPPORTED_STEPS
         or not state.options.reuse_context_kv
         or not state.options.static_draft_kv
         or not state.options.fused_projections

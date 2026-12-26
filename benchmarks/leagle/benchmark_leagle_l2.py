@@ -17,6 +17,7 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--repeat", type=int, default=6)
     parser.add_argument("--tokens", type=int, default=96)
+    parser.add_argument("--steps", type=int, choices=(7, 15), default=15, help="Draft tokens per round")
     parser.add_argument("--l2", action=argparse.BooleanOptionalAction, default=False)
     args = parser.parse_args()
 
@@ -31,12 +32,14 @@ def main():
     pools = {(b, n): [ids[:n] for ids in data if len(ids) >= n] for b, n in cases}
     if any(len(ids) < b for (b, _), ids in pools.items()):
         parser.error("provide enough prompts for every batch and length")
+    max_batch = max(batch for batch, _ in cases)
+    decode_query_len = args.steps + 1
     llm = LLM(
         model=args.model,
         tensor_parallel_size=1,
         dtype="bfloat16",
         skip_tokenizer_init=True,
-        max_num_seqs=8,
+        max_num_seqs=max_batch,
         max_model_len=4096,
         max_num_batched_tokens=12288,
         enable_prefix_caching=False,
@@ -45,12 +48,12 @@ def main():
         additional_config={"enable_leagle_draft_l2_reuse": args.l2},
         compilation_config={
             "cudagraph_mode": "FULL_DECODE_ONLY",
-            "cudagraph_capture_sizes": [16 * i for i in range(1, 9)],
+            "cudagraph_capture_sizes": [decode_query_len * batch for batch in range(1, max_batch + 1)],
         },
         speculative_config={
             "method": "leagle",
             "model": args.draft,
-            "num_speculative_tokens": 15,
+            "num_speculative_tokens": args.steps,
             "draft_sample_method": "greedy",
             "leagle_use_candidate_head": False,
             "leagle_lm_head_quantization": "w8a8",
@@ -78,7 +81,12 @@ def main():
         rate = args.repeat * args.tokens * b / sum(row["seconds"] for row in samples)
         print(f"batch={b} length={n} output tokens/s={rate:.2f}", flush=True)
         results.append({"batch": b, "length": n, "tokens_per_second": rate, "samples": samples})
-        args.output.write_text(json.dumps(dict(l2_requested=args.l2, tokens=args.tokens, results=results), indent=2))
+        args.output.write_text(
+            json.dumps(
+                dict(l2_requested=args.l2, num_speculative_tokens=args.steps, tokens=args.tokens, results=results),
+                indent=2,
+            )
+        )
 
 
 if __name__ == "__main__":
