@@ -7,6 +7,8 @@ import torch
 from vllm.v1.worker.gpu.spec_decode.leagle.graph import NativeLEagleGraphBackend
 from vllm.v1.worker.gpu.spec_decode.leagle.speculator import LEagleSpeculator
 
+from vllm_ascend.ascend_config import get_ascend_config
+
 
 class AscendLEagleSpeculator(LEagleSpeculator):
     """PyTorch SDPA on NPU, with native ACL FULL graphs for the drafter."""
@@ -26,12 +28,18 @@ class AscendLEagleSpeculator(LEagleSpeculator):
                 release_source=release,
             )
             return
-        self.model.set_quantized_lm_head(
-            AscendLEagleInt8Head(self.model.lm_head.weight), release_source=release
-        )
+        self.model.set_quantized_lm_head(AscendLEagleInt8Head(self.model.lm_head.weight), release_source=release)
 
     def create_graph_backend(self):
         return NativeLEagleGraphBackend(torch.npu, self.device, torch.npu.NPUGraph)
+
+    def init_cudagraph_manager(self, cudagraph_mode):
+        super().init_cudagraph_manager(cudagraph_mode)
+        if self.graph_runner is None or self.execution is None or not get_ascend_config().enable_leagle_draft_l2_reuse:
+            return
+        from vllm_ascend.worker.v2.spec_decode.leagle_l2 import maybe_enable_l2
+
+        self.graph_runner.execution = maybe_enable_l2(self.execution)
 
     def create_rmsnorm_impl(self):
         def rms_norm(hidden, weight, epsilon):

@@ -22,6 +22,10 @@ def test_leagle_dispatch_keeps_its_own_speculator(monkeypatch):
     class LEagleSpeculator:
         def __init__(self, config, device):
             self.config, self.device = config, device
+            self.execution = object()
+
+        def init_cudagraph_manager(self, cudagraph_mode):
+            self.graph_runner = SimpleNamespace(execution=self.execution) if cudagraph_mode else None
 
     upstream.LEagleSpeculator = LEagleSpeculator
     monkeypatch.setitem(sys.modules, upstream_name, upstream)
@@ -29,6 +33,10 @@ def test_leagle_dispatch_keeps_its_own_speculator(monkeypatch):
     graph_module = ModuleType(graph_name)
     graph_module.NativeLEagleGraphBackend = lambda api, device, cls: (api, device, cls)
     monkeypatch.setitem(sys.modules, graph_name, graph_module)
+    ascend_config = SimpleNamespace(enable_leagle_draft_l2_reuse=False)
+    ascend_config_module = ModuleType("vllm_ascend.ascend_config")
+    ascend_config_module.get_ascend_config = lambda: ascend_config
+    monkeypatch.setitem(sys.modules, ascend_config_module.__name__, ascend_config_module)
     root = Path(__file__).resolve().parents[2]
     name = "vllm_ascend.worker.v2.spec_decode.leagle"
     spec = importlib.util.spec_from_file_location(name, root / "vllm_ascend/worker/v2/spec_decode/leagle.py")
@@ -67,12 +75,20 @@ def test_leagle_dispatch_keeps_its_own_speculator(monkeypatch):
     assert installed[-1] == (("int8", weight), {"release_source": True})
     proposer.model.candidate_head_enabled = False
     proposer.model.lm_head = SimpleNamespace(weight=weight)
-    proposer.model.set_quantized_lm_head = (
-        lambda head, **kwargs: installed.append(("full", head, kwargs))
-    )
+    proposer.model.set_quantized_lm_head = lambda head, **kwargs: installed.append(("full", head, kwargs))
     proposer.configure_lm_head_quantization()
     assert installed[-1] == ("full", ("int8", weight), {"release_source": True})
 
+    l2 = ModuleType("vllm_ascend.worker.v2.spec_decode.leagle_l2")
+    l2.maybe_enable_l2 = lambda execution: ("l2", execution)
+    monkeypatch.setitem(sys.modules, l2.__name__, l2)
+    proposer.init_cudagraph_manager(True)
+    assert proposer.graph_runner.execution is proposer.execution
+    ascend_config.enable_leagle_draft_l2_reuse = True
+    proposer.init_cudagraph_manager(True)
+    assert proposer.graph_runner.execution == ("l2", proposer.execution)
+    proposer.init_cudagraph_manager(False)
+    assert proposer.graph_runner is None
 
 
 @torch.inference_mode()

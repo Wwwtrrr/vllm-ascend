@@ -527,6 +527,7 @@ class AscendConfig:
             "enable_force_eplb": false,
             "enable_pcp_o_proj_weight_sharding": true,
             "enable_pcp_embedding_lmhead_weight_sharding": true,
+            "enable_leagle_draft_l2_reuse": false,
             "dspark_lm_head_quantization": null,
             "mix_placement": false,
             "pa_shape_list": [],
@@ -666,6 +667,7 @@ class AscendConfig:
     enable_kv_nz: bool = False
     leagle_target_device_fa3: StrictBool = False
     leagle_target_input_full_graph: StrictBool = False
+    enable_leagle_draft_l2_reuse: StrictBool = False
     kv_trace: KVTraceConfig = dataclasses.field(default_factory=KVTraceConfig)
     kv_pool_range_debug: bool = False
     enable_mc2_hierarchy_comm: bool = False  # deprecated, will be replaced by mc2_comm_alg = "hierarchy"

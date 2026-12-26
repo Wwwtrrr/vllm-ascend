@@ -330,3 +330,44 @@ the same branches. Compare the interval between target replays and
 
 Use the same checkpoint environment variables as above, with
 `-k real_qwen3_leagle_fa3_target_input_prefix`, to compare the two FA3 runs.
+
+## Experimental L2 reuse for single-device draft graphs
+
+Source the CANN environment and build the optional projection kernel from an
+editable vLLM-Ascend checkout.
+
+```bash
+bash csrc/leagle_l2/build.sh
+```
+
+Add `"enable_leagle_draft_l2_reuse": True` to `LLM(additional_config=...)` or pass
+`--additional-config '{"enable_leagle_draft_l2_reuse":true}'` when serving.
+The option defaults to `False`. It can be combined with the target FA3 and
+target-input options above.
+
+The experiment requires a standard V2 worker with a LEAGLE FULL draft graph,
+TP=1, 15 speculative tokens, a single Qwen3-4B draft layer visited once per
+token, and a full 151,936-row W8A8 head in NZ layout. Use BF16 decoder
+projections and enable fused projections, context KV reuse, and static draft
+KV. Supported graph batches are 1, 2, 4 and 8. The worker uses native
+projections for unsupported configurations or a missing kernel build.
+
+Compatible A3 devices use the A3 cache profile. On Ascend 910B (A2), the
+worker uses the Cube core count and L2 size reported by `torch_npu`. The
+worker compares sample projections against native BF16 results before
+capturing the graphs. On A2 an MLP projection can fall back independently.
+Look for `LEAGLE L2 draft projections enabled` in the startup log.
+
+To compare the two modes on the same device, supply a JSON list or mapping of
+pretokenized prompts with enough rows for the benchmark's batch and length
+cases. The benchmark uses `FULL_DECODE_ONLY` for the target and measures
+offline generation after warmup. Compare throughput and per-request token
+hashes between runs.
+
+```bash
+for mode in --no-l2 --l2; do
+  VLLM_USE_V2_MODEL_RUNNER=1 python benchmarks/leagle/benchmark_leagle_l2.py \
+    "$mode" --model /path/to/Qwen3-4B --draft /path/to/LEAGLE \
+    --prompts /path/to/prompts.json --output "leagle-${mode#--}.json"
+done
+```
