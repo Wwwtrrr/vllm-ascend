@@ -49,6 +49,25 @@ def test_leagle_dispatch_keeps_its_own_speculator(monkeypatch):
     npu = SimpleNamespace(NPUGraph=object)
     monkeypatch.setattr(torch, "npu", npu, raising=False)
     assert proposer.create_graph_backend() == (npu, "npu:0", object)
+
+    def add_rms_norm(hidden, update, weight, epsilon):
+        assert hidden.shape == update.shape == (6, 4)
+        summed = hidden + update
+        scale = torch.rsqrt(summed.square().mean(-1, keepdim=True) + epsilon)
+        return summed * scale * weight, scale, summed
+
+    monkeypatch.setattr(torch.ops.npu, "npu_add_rms_norm", add_rms_norm, raising=False)
+    hidden, update, gamma = torch.randn(2, 3, 4), torch.randn(2, 3, 4), torch.ones(4)
+    summed, normalized = proposer.create_add_rmsnorm_impl()(hidden, update, gamma, 1e-6)
+    torch.testing.assert_close(summed, hidden + update)
+    torch.testing.assert_close(normalized, torch.nn.functional.rms_norm(summed, (4,), gamma, 1e-6))
+
+    torch_npu = ModuleType("torch_npu")
+    monkeypatch.setitem(sys.modules, "torch_npu", torch_npu)
+    assert proposer.create_swiglu_impl() is None
+    torch_npu.npu_swiglu = object()
+    assert proposer.create_swiglu_impl() is torch_npu.npu_swiglu
+
     quant = ModuleType("vllm_ascend.worker.v2.spec_decode.leagle_quant")
     quant.AscendLEagleInt8Head = lambda weight: ("int8", weight)
     monkeypatch.setitem(sys.modules, quant.__name__, quant)
@@ -76,7 +95,7 @@ def test_leagle_dispatch_keeps_its_own_speculator(monkeypatch):
 
 
 @torch.inference_mode()
-@pytest.mark.parametrize("width", [32, 640])
+@pytest.mark.parametrize("width", [32, 320, 640])
 def test_int8_head_preserves_source_and_matches_scaled_integer_reference(width):
     path = Path(__file__).resolve().parents[2] / "vllm_ascend/worker/v2/spec_decode/leagle_quant.py"
     spec = importlib.util.spec_from_file_location("leagle_quant_cpu_contract", path)

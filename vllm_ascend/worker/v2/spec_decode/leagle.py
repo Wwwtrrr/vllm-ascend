@@ -48,3 +48,24 @@ class AscendLEagleSpeculator(LEagleSpeculator):
             return torch.ops.npu.npu_rms_norm(flattened, weight, epsilon)[0].view_as(hidden)
 
         return rms_norm
+
+    def create_add_rmsnorm_impl(self):
+        op = getattr(torch.ops.npu, "npu_add_rms_norm", None)
+        if op is None:
+            return None
+
+        def add_rms_norm(hidden, update, weight, epsilon):
+            normalized, _, summed = op(
+                hidden.reshape(-1, hidden.shape[-1]).contiguous(),
+                update.reshape(-1, update.shape[-1]).contiguous(),
+                weight,
+                epsilon,
+            )
+            return summed.view_as(hidden), normalized.view_as(hidden)
+
+        return add_rms_norm
+
+    def create_swiglu_impl(self):
+        import torch_npu
+
+        return getattr(torch_npu, "npu_swiglu", None)
