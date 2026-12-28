@@ -22,6 +22,8 @@ _A3_L2_BYTES = 192 * _MIB
 _RESERVE = 8 * _MIB
 _ROWS = (1, 2, 4, 8)
 _STEPS = 15
+_R320_STEPS = (7, 15)
+_R320_RANK = 320
 _A3_CORES = 20
 _HEAD = (2560, 151936)
 _ATTENTION_PROJECTIONS = ("qkv", "out")
@@ -92,27 +94,49 @@ def _weights(layer, model):
     }
 
 
-def _eligible(state):
+def _eligible_head(state):
     model = state.model
-    head = model.quantized_lm_head
     if (
         model.tp.size != 1
         or len(model.layers) != 1
         or model.attention_depth != 1
         or model.layers[0].ffn_loops != 1
-        or state.tokens != _STEPS
         or not state.options.reuse_context_kv
         or not state.options.static_draft_kv
         or not state.options.fused_projections
-        or head is None
-        or head.weight_int8.shape != _HEAD
-        or head.weight_int8.dtype != torch.int8
-        or head.weight_int8.device.type != "npu"
         or model.layers[0].self_attn._qkv_bias is not None
     ):
-        return False
+        return None
+
+    if model.candidate_head_enabled:
+        candidate = model.candidate_head
+        if candidate is None or model.candidate_rerank or state.tokens not in _R320_STEPS:
+            return None
+        head = candidate.quantized_up
+        expected_shape = (_R320_RANK, model.draft_vocab_size)
+        down = candidate.down_proj.weight
+        if (
+            head is None
+            or down.shape != (_R320_RANK, _HEAD[0])
+            or down.dtype != torch.bfloat16
+            or down.device != head.weight_int8.device
+        ):
+            return None
+    else:
+        if state.tokens != _STEPS:
+            return None
+        head = model.quantized_lm_head
+        expected_shape = _HEAD
+
+    if (
+        head is None
+        or head.weight_int8.shape != expected_shape
+        or head.weight_int8.dtype != torch.int8
+        or head.weight_int8.device.type != "npu"
+    ):
+        return None
     weights = _weights(model.layers[0], model)
-    return all(
+    if all(
         w is not None
         and w.shape == _SHAPES[name]
         and w.device == head.weight_int8.device
@@ -120,7 +144,9 @@ def _eligible(state):
         and w.is_contiguous()
         and w.storage_offset() == 0
         for name, w in weights.items()
-    )
+    ):
+        return head
+    return None
 
 
 class _Projection:
@@ -211,7 +237,7 @@ class _DraftLinears(TorchFunctionMode):
 
 
 class _CaptureExecution:
-    def __init__(self, execution, projections, ops, profile):
+    def __init__(self, execution, projections, ops, profile, head):
         self.execution = execution
         self.projections = projections
         self.ops = ops
@@ -220,11 +246,12 @@ class _CaptureExecution:
         self.kv_bytes_per_token = sum(
             t.shape[1] * t.shape[-1] * t.element_size() for pair in execution.prefix_kv for t in pair
         )
-        self.bytes = {key: p.packed.numel() * p.packed.element_size() for key, p in projections.items()}
-        scales = execution.model.quantized_lm_head.weight_scale
-        self.fixed_bytes = (
-            sum(self.bytes[k] for k in ("input", "gate", "down")) + scales.numel() * scales.element_size()
-        )
+        self.bytes = {key: p.packed.nbytes for key, p in projections.items()}
+        scales = head.weight_scale
+        self.fixed_bytes = sum(self.bytes[k] for k in ("input", "gate", "down")) + scales.nbytes
+        if execution.model.candidate_head_enabled:
+            # The compact INT8 head may compete with the decoder for L2 residency.
+            self.fixed_bytes += head.weight_int8.nbytes + execution.model.candidate_head.down_proj.weight.nbytes
 
     def __getattr__(self, key):
         return getattr(self.execution, key)
@@ -242,13 +269,13 @@ class _CaptureExecution:
 @torch.inference_mode()
 def maybe_enable_l2(execution):
     """Build the opt-in profile before capture and preserve native fallback."""
-    if not _eligible(execution):
+    head = _eligible_head(execution)
+    if head is None:
         _LOG.info("LEAGLE L2 uses native projections for this draft configuration")
         return execution
     import torch_npu
 
     model = execution.model
-    head = model.quantized_lm_head
     device = head.weight_int8.device
     if torch.npu.current_device() != device.index or str(torch_npu.get_npu_format(head.weight_int8)) != "FRACTAL_NZ":
         _LOG.info("LEAGLE L2 uses native projections when the active device or INT8 head layout differs")
@@ -305,9 +332,11 @@ def maybe_enable_l2(execution):
                 proj.indices.clear()
                 break
     _LOG.info(
-        "LEAGLE L2 draft projections enabled on %s (%d Cube cores, %.1f MiB L2 budget)",
+        "LEAGLE L2 draft projections enabled on %s (%d Cube cores, %.1f MiB L2 budget, %d steps, head input width %d)",
         device_name,
         profile.cube_cores,
         profile.l2_bytes / _MIB,
+        execution.tokens,
+        head.weight_int8.shape[0],
     )
-    return _CaptureExecution(execution, projections, torch_npu, profile)
+    return _CaptureExecution(execution, projections, torch_npu, profile, head)

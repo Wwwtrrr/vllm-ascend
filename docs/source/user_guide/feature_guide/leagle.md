@@ -288,15 +288,21 @@ bash csrc/leagle_l2/build.sh
 export VLLM_ASCEND_LEAGLE_L2=1
 ```
 
-Start a fresh V2 worker with FULL decode graphs, 15 speculative tokens,
-`leagle_lm_head_quantization="w8a8"` and the default fused projections,
-context KV reuse and static draft KV. Eager execution and other proposal
-lengths keep the original path. Look for `LEAGLE L2 draft projections enabled`
-at startup. Setting the variable to 0 and restarting restores native capture.
+Start a fresh V2 worker with FULL decode graphs, `leagle_lm_head_quantization="w8a8"`
+and the default fused projections, context KV reuse and static draft KV. The
+dense head profile uses 15 speculative tokens. A trained rank-320 SlimSpec head
+supports 7 or 15 speculative tokens with `leagle_candidate_rerank=false`. W8A8
+applies to the rank-320 vocabulary up-projection. Both candidate projections
+use their native kernels, and the cache estimate includes their weights.
+Eager execution and unsupported proposal lengths use native projections.
+Look for `LEAGLE L2 draft projections enabled` at startup. Setting the variable
+to 0 and restarting restores native capture.
 
 The model profile covers a single physical Qwen3-4B draft layer visited once
-per token. It expects BF16 projections, hidden width 2,560, FFN width 9,728,
-a full 151,936-row INT8 head in NZ layout, and graph batches of 1, 2, 4 or 8.
+per token. It expects BF16 decoder projections, hidden width 2,560, FFN width
+9,728, an INT8 scoring head in NZ layout, and graph batches of 1, 2, 4 or 8.
+The dense head uses 151,936 vocabulary rows. The rank-320 head uses the
+checkpoint's draft vocabulary.
 Other shapes, multiple devices and missing kernel builds use native projections.
 
 The A3 profile uses 20 Cube cores and a 192 MiB L2 budget. On Ascend 910B (A2),

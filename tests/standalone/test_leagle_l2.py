@@ -105,6 +105,88 @@ def test_tensor_parallel_falls_back_before_loading_kernel(policy):
     assert policy.maybe_enable_l2(state) is state
 
 
+def _draft_state(policy, rank, steps, *, rerank=False, quantized=True, vocab=151936):
+    device = SimpleNamespace(type="npu", index=0)
+
+    def weight(shape, dtype):
+        tensor = torch.empty(shape, dtype=dtype, device="meta")
+        return SimpleNamespace(
+            shape=tensor.shape,
+            dtype=dtype,
+            nbytes=tensor.nbytes,
+            device=device,
+            is_contiguous=lambda: True,
+            storage_offset=lambda: 0,
+        )
+
+    weights = {name: weight(shape, torch.bfloat16) for name, shape in policy._SHAPES.items()}
+    head = SimpleNamespace(
+        weight_int8=weight((rank or 2560, vocab), torch.int8),
+        weight_scale=weight((vocab,), torch.float32),
+    )
+    candidate = (
+        SimpleNamespace(
+            quantized_up=head if quantized else None,
+            down_proj=SimpleNamespace(weight=weight((rank, 2560), torch.bfloat16)),
+        )
+        if rank
+        else None
+    )
+    layer = SimpleNamespace(
+        ffn_loops=1,
+        self_attn=SimpleNamespace(
+            _qkv_bias=None,
+            _qkv_weight=weights["qkv"],
+            o_proj=SimpleNamespace(weight=weights["out"]),
+        ),
+        _gate_up_weight=weights["gate"],
+        mlp=SimpleNamespace(down_proj=SimpleNamespace(weight=weights["down"])),
+    )
+    model = SimpleNamespace(
+        tp=SimpleNamespace(size=1),
+        attention_depth=1,
+        input_fc=SimpleNamespace(weight=weights["input"]),
+        layers=[layer],
+        candidate_head_enabled=rank is not None,
+        candidate_rerank=rerank,
+        candidate_head=candidate,
+        draft_vocab_size=vocab,
+        quantized_lm_head=head if rank is None and quantized else None,
+    )
+    options = SimpleNamespace(reuse_context_kv=True, static_draft_kv=True, fused_projections=True)
+    return SimpleNamespace(model=model, options=options, tokens=steps, prefix_kv=()), head
+
+
+@pytest.mark.parametrize(
+    "rank,steps,rerank,quantized,vocab,expected",
+    [
+        (320, 7, False, True, 151936, True),
+        (320, 15, False, True, 151936, True),
+        (320, 7, False, True, 32768, True),
+        (320, 6, False, True, 151936, False),
+        (320, 7, True, True, 151936, False),
+        (320, 7, False, False, 151936, False),
+        (640, 7, False, True, 151936, False),
+        (None, 15, False, True, 151936, True),
+        (None, 7, False, True, 151936, False),
+    ],
+)
+def test_l2_selects_the_live_quantized_head(policy, rank, steps, rerank, quantized, vocab, expected):
+    state, head = _draft_state(policy, rank, steps, rerank=rerank, quantized=quantized, vocab=vocab)
+    assert policy._eligible_head(state) is (head if expected else None)
+
+
+def test_r320_budget_reserves_both_head_weights(policy):
+    profile = policy._DeviceProfile(20, 192 * policy._MIB, True)
+    state, head = _draft_state(policy, 320, 7)
+    weights = policy._weights(state.model.layers[0], state.model)
+    projections = {name: SimpleNamespace(packed=w, bypass=w) for name, w in weights.items()}
+    rollout = policy._CaptureExecution(state, projections, None, profile, head)
+    decoder_bytes = sum(weights[k].nbytes for k in ("input", "gate", "down"))
+    candidate_bytes = head.weight_int8.nbytes + state.model.candidate_head.down_proj.weight.nbytes
+    assert rollout.fixed_bytes == decoder_bytes + head.weight_scale.nbytes + candidate_bytes
+
+
 def test_mode_leaves_unrelated_and_biased_projections_alone(policy):
     def reject(*args):
         pytest.fail("Unrelated or biased operations must never reach the custom kernel")
