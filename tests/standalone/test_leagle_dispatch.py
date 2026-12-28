@@ -23,6 +23,9 @@ def test_leagle_dispatch_keeps_its_own_speculator(monkeypatch):
         def __init__(self, config, device):
             self.config, self.device = config, device
 
+        def init_cudagraph_manager(self, cudagraph_mode):
+            self.graph_runner = SimpleNamespace(execution=self.execution)
+
     upstream.LEagleSpeculator = LEagleSpeculator
     monkeypatch.setitem(sys.modules, upstream_name, upstream)
     graph_name = "vllm.v1.worker.gpu.spec_decode.leagle.graph"
@@ -56,6 +59,27 @@ def test_leagle_dispatch_keeps_its_own_speculator(monkeypatch):
     npu = SimpleNamespace(NPUGraph=object)
     monkeypatch.setattr(torch, "npu", npu, raising=False)
     assert proposer.create_graph_backend() == (npu, "npu:0", object)
+
+    l2 = ModuleType("vllm_ascend.worker.v2.spec_decode.leagle_l2")
+    l2_execution = object()
+    l2.maybe_enable_l2 = lambda execution: l2_execution
+    monkeypatch.setitem(sys.modules, l2.__name__, l2)
+    proposer.execution = object()
+    monkeypatch.delenv("VLLM_ASCEND_LEAGLE_L2", raising=False)
+    proposer.init_cudagraph_manager("FULL")
+    assert proposer.graph_runner.execution is proposer.execution
+
+    monkeypatch.setenv("VLLM_ASCEND_LEAGLE_L2", "0")
+    proposer.init_cudagraph_manager("FULL")
+    assert proposer.graph_runner.execution is proposer.execution
+
+    monkeypatch.setenv("VLLM_ASCEND_LEAGLE_L2", "1")
+    proposer.init_cudagraph_manager("FULL")
+    assert proposer.graph_runner.execution is l2_execution
+
+    monkeypatch.setenv("VLLM_ASCEND_LEAGLE_L2", "true")
+    with pytest.raises(ValueError, match="VLLM_ASCEND_LEAGLE_L2"):
+        proposer.init_cudagraph_manager("FULL")
 
     def add_rms_norm(hidden, update, weight, epsilon):
         assert hidden.shape == update.shape == (6, 4)
