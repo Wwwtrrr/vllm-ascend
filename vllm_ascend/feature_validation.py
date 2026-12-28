@@ -303,8 +303,9 @@ def _validate_leagle_target_device_fa3(vllm_config: VllmConfig, ascend_config: A
         raise ValueError(f"{option} requires a Qwen3ForCausalLM target with LEAGLE speculation.")
     if not requested:
         return
-    if ascend_config.leagle_target_input_full_graph:
-        raise ValueError(f"{option} cannot be combined with the FIA-only leagle_target_input_full_graph.")
+    if ascend_config.leagle_target_input_full_graph and vllm_config.scheduler_config.max_num_seqs != 1:
+        # Native FA3 captures the active request count as a host scalar.
+        raise ValueError(f"{option} with leagle_target_input_full_graph requires max_num_seqs=1.")
 
     from importlib import util
     from importlib.metadata import PackageNotFoundError, version

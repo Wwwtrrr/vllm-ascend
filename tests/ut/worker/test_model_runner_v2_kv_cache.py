@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vllm-ascend project
 
 from contextlib import nullcontext
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -71,7 +71,9 @@ def test_leagle_target_graph_validates_cache_policy_and_layout(layout):
         block_tables=tables,
         attn_groups=[[SimpleNamespace(backend=AscendAttentionBackend, kernel_block_size=None)]],
         uses_inputs_embeds=False,
+        _leagle_target_device_lengths=False,
     )
+    runner._uses_native_qwen3_rope = MethodType(model_runner.NPUModelRunner._uses_native_qwen3_rope, runner)
     init_graph = model_runner.NPUModelRunner._init_leagle_target_input_graph
     if layout == "native-sliding":
         with pytest.raises(ValueError, match="dense Qwen3"):

@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from typing import TYPE_CHECKING
+
 import numpy as np
 import torch
 from vllm.config import CUDAGraphMode
+from vllm.forward_context import get_forward_context
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import PIN_MEMORY, async_tensor_h2d
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
@@ -11,6 +14,9 @@ from vllm.v1.worker.gpu.states import RequestState
 
 from vllm_ascend.worker.v2.block_table import AscendBlockTables
 from vllm_ascend.worker.v2.input_batch import AscendInputBuffers
+
+if TYPE_CHECKING:
+    from vllm_ascend.attention.flash_attention_v3 import AscendFlashAttentionMetadataBuilder
 
 
 @triton.jit
@@ -101,17 +107,20 @@ def _prepare_leagle_target_tokens(
 
 
 class LEagleTargetInputGraph:
-    """Prepare dense FIA target inputs in persistent graph buffers."""
+    """Prepare dense target inputs in persistent graph buffers."""
 
     def __init__(
         self,
         block_tables: AscendBlockTables,
         input_buffers: AscendInputBuffers,
         req_states: RequestState | None = None,
+        *,
+        fa3_builders: tuple[tuple[str, "AscendFlashAttentionMetadataBuilder"], ...] = (),
     ) -> None:
         self.block_tables = block_tables
         self.input_buffers = input_buffers
         self.req_states = req_states
+        self.fa3_builders = fa3_builders
         max_reqs = block_tables.max_num_reqs
         self.request_metadata = torch.full(
             (1 + max_reqs * (2 if req_states is not None else 1),),
@@ -201,3 +210,8 @@ class LEagleTargetInputGraph:
             desc.num_tokens,
             actual_num_reqs=self.request_count,
         )
+        if self.fa3_builders:
+            attn_metadata = get_forward_context().attn_metadata
+            assert isinstance(attn_metadata, dict)
+            for layer_name, builder in self.fa3_builders:
+                builder.update_scheduler_metadata(attn_metadata[layer_name])

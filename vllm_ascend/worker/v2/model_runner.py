@@ -23,7 +23,7 @@ from collections.abc import Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import numpy.typing as npt
@@ -167,6 +167,8 @@ from vllm_ascend.worker.v2.utils import (
 
 if TYPE_CHECKING:
     from vllm.v1.worker.utils import AttentionGroup
+
+    from vllm_ascend.attention.flash_attention_v3 import AscendFlashAttentionMetadataBuilder
 
 
 def _should_skip_dp_metadata_sync(config: VllmConfig, collective_draft: bool) -> bool:
@@ -607,8 +609,6 @@ class NPUModelRunner(GPUModelRunner):
                 if isinstance(self.speculator, DraftModelSpeculator):
                     self.pcp_manager.set_speculator(self.speculator)
                 self.model_state.pcp_manager = self.pcp_manager
-        if self.ascend_config.leagle_target_input_full_graph:
-            self._init_leagle_target_input_graph()
         bind_dspark_context_receiver(
             self.vllm_config,
             sparse_offload_enabled=sparse_cfg.enabled,
@@ -676,6 +676,9 @@ class NPUModelRunner(GPUModelRunner):
         self._leagle_target_device_lengths = False
         if getattr(self.ascend_config, "leagle_target_device_fa3", None) is True:
             self._enable_leagle_target_device_lengths()
+        self._skip_shared_rope_update = self._leagle_target_device_lengths and self._uses_native_qwen3_rope()
+        if self.ascend_config.leagle_target_input_full_graph:
+            self._init_leagle_target_input_graph()
 
         # Only target-model layers determine whether FIA is in use. This flag
         # is used for adaptive verification handling.
@@ -835,12 +838,14 @@ class NPUModelRunner(GPUModelRunner):
             )
         cache_groups = self.kv_cache_config.kv_cache_groups
         layer_specs = _get_layer_kv_cache_specs(self.kv_cache_config)
+        use_device_fa3 = self._leagle_target_device_lengths
+        attn_groups = [group for groups in self.attn_groups for group in groups]
         if (
             self.model_config.hf_text_config.model_type != "qwen3"
             or len(cache_groups) != 1
             # Upstream separates the allocation policy from the tensor layout.
             or cache_groups[0].manager_cls is not FullAttentionManager
-            or any(group.backend is not AscendAttentionBackend for groups in self.attn_groups for group in groups)
+            or (not use_device_fa3 and any(group.backend is not AscendAttentionBackend for group in attn_groups))
             or not layer_specs
             or any(
                 type(spec) not in (AttentionSpec, FullAttentionSpec)
@@ -849,22 +854,37 @@ class NPUModelRunner(GPUModelRunner):
                 for spec in layer_specs.values()
             )
         ):
-            raise ValueError(f"{option} requires a dense Qwen3 target with a single BF16/FP16 FIA KV cache group.")
-        if any(group.kernel_block_size is not None for groups in self.attn_groups for group in groups):
-            raise ValueError(f"{option} requires the FIA kernel block size for the KV cache. Set block_size=128.")
+            raise ValueError(f"{option} requires dense Qwen3 with one BF16/FP16 FIA or native FA3 KV cache group.")
+        if any(group.kernel_block_size is not None for group in attn_groups):
+            raise ValueError(f"{option} requires the native kernel block size for the KV cache. Set block_size=128.")
         # Native Qwen3 reads its own RoPE cache. Compatibility-device RoPE and
         # embedding overlays can consume inputs before the graph is replayed.
         can_defer_inputs = (
-            self.model_config.architecture == "Qwen3ForCausalLM"
-            and not self.uses_inputs_embeds
+            self._uses_native_qwen3_rope()
             and not self.speculative_config.speculator_config.parallel_drafting
             and self.model_state.num_new_sampled_tokens_per_step == 1
-            and not get_current_hardware_profile().supports(HardwareCapability.COMPATIBILITY_OP_IMPLEMENTATIONS)
         )
+        if use_device_fa3 and not can_defer_inputs:
+            raise ValueError(f"{option} with native FA3 requires text-only Qwen3 and standard LEAGLE inputs.")
+        fa3_builders: tuple[tuple[str, AscendFlashAttentionMetadataBuilder], ...] = ()
+        if use_device_fa3:
+            # _enable_leagle_target_device_lengths checks the backend and builder types.
+            fa3_builders = tuple(
+                (group.layer_names[0], cast("AscendFlashAttentionMetadataBuilder", group.get_metadata_builder(0)))
+                for group in attn_groups
+            )
         manager.leagle_target_inputs = LEagleTargetInputGraph(
             self.block_tables,
             self.input_buffers,
             self.req_states if can_defer_inputs else None,
+            fa3_builders=fa3_builders,
+        )
+
+    def _uses_native_qwen3_rope(self) -> bool:
+        return (
+            self.model_config.architecture == "Qwen3ForCausalLM"
+            and not self.uses_inputs_embeds
+            and not get_current_hardware_profile().supports(HardwareCapability.COMPATIBILITY_OP_IMPLEMENTATIONS)
         )
 
     @torch.inference_mode()
@@ -1404,7 +1424,7 @@ class NPUModelRunner(GPUModelRunner):
             # prompt_lens is only used in R-SWA case.
             prompt_lens = self.req_states.prompt_len.gpu[idx_mapping]
 
-        if num_tokens_after_padding > num_tokens:
+        if token_input_graph is None and num_tokens_after_padding > num_tokens:
             self.input_buffers.input_ids[num_tokens:num_tokens_after_padding].zero_()
             self.input_buffers.positions[num_tokens:num_tokens_after_padding].zero_()
         input_batch = AscendInputBatch(
@@ -1454,8 +1474,8 @@ class NPUModelRunner(GPUModelRunner):
         if self.pcp_manager is not None:
             input_batch = self.pcp_manager.partition_batch(input_batch, batch_desc)
 
-        # Native Qwen3 uses its module-local RoPE cache during forward.
-        if token_input_graph is None:
+        # Native Qwen3 uses its module-local RoPE cache with either target backend.
+        if token_input_graph is None and not getattr(self, "_skip_shared_rope_update", False):
             update_cos_sin(input_batch.positions)
 
         return input_batch
@@ -1476,7 +1496,7 @@ class NPUModelRunner(GPUModelRunner):
     def prepare_attn(self, input_batch: InputBatch) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
         if not isinstance(input_batch, AscendInputBatch) or not input_batch.leagle_target_inputs_in_graph:
             return super().prepare_attn(input_batch)
-        # FIA binds these addresses now. The captured prefix fills them before attention.
+        # The attention backend binds these addresses before the captured prefix fills them.
         num_reqs = input_batch.num_reqs_after_padding
         self.block_tables._num_dirty_rows = max(self.block_tables._num_dirty_rows, input_batch.num_reqs)
         block_tables = tuple(table[:num_reqs] for table in self.block_tables.input_block_tables)

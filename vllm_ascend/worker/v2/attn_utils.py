@@ -269,6 +269,7 @@ def build_attn_metadata(
     for_cudagraph_capture: bool = False,
     causal: bool | Mapping[int, bool] = True,
     full_graph_mode: bool = False,
+    defer_fa3_scheduler: bool = False,
     req_ids_tensor: torch.Tensor | None = None,
     token_to_req: torch.Tensor | None = None,
     offload_dummy: bool = False,
@@ -486,6 +487,9 @@ def build_attn_metadata(
                 if not for_cudagraph_capture and model_specific_attn_metadata is not None
                 else {}
             )
+            if defer_fa3_scheduler:
+                # The LEAGLE runner validates that every target group is native FA3.
+                attn_metadata_extra_kwargs["defer_scheduler_metadata"] = True
             if is_dsa_builder:
                 # DSA cache groups share request-level metadata during replay.
                 attn_metadata_extra_kwargs.update(

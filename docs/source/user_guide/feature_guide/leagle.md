@@ -233,15 +233,23 @@ For A2/A3 Qwen3 targets using LEAGLE and a standard FULL graph mode, set
 `additional_config={"leagle_target_device_fa3": True}` on `LLM` or pass
 `--additional-config '{"leagle_target_device_fa3":true}'` when serving. Use
 matching BF16 or FP16 query and KV dtypes, 128-token KV blocks and a compatible
-`flash-attn-npu` installation at version `0.5.1.post1` or later. Leave the
-FIA-specific `leagle_target_input_full_graph` option off in this run.
+`flash-attn-npu` installation at version `0.5.1.post1` or later.
 
 FA3 consumes the verified sequence lengths on the device. The target graph uses
-the native FA3 scheduling metadata in place of the per-layer FIA task updates.
-For an A/B comparison, use `leagle_target_device_fa3=False` for the FIA run and
-keep the rest of the launch configuration fixed. Omit the key to use automatic
-backend selection. Compare target replay, output token agreement, accepted draft
-length and TPOT on the same prompts.
+FA3 scheduling metadata, and native Qwen3 uses its per-layer RoPE cache.
+With `max_num_seqs=1` and synchronous scheduling, also set
+`leagle_target_input_full_graph=True` to capture verification inputs, KV slot
+mappings, and the FA3 scheduler update in the same FULL target graph. FA3
+requires a fixed active request count in this graph. Eager and PIECEWISE
+batches prepare inputs and scheduling metadata as usual. The worker logs
+`LEAGLE target input preparation and FA3 tiling captured in the FULL graph.`
+after capturing a supported graph.
+
+To compare target FA3 with and without the combined graph, keep
+`leagle_target_device_fa3=True` and vary `leagle_target_input_full_graph`.
+Compare target replay, output token agreement, accepted draft length, and TPOT
+on the same prompts. Use `leagle_target_device_fa3=False` for a FIA run or
+omit the key to use automatic backend selection.
 
 ## Tensor-parallel LEAGLE
 

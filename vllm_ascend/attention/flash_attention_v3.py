@@ -244,6 +244,8 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
         common_prefix_len: int,
         common_attn_metadata: AscendCommonAttentionMetadata,
         fast_build: bool = False,
+        *,
+        defer_scheduler_metadata: bool = False,
     ) -> AscendFlashAttentionMetadata:
         common = common_attn_metadata
         num_reqs = common.num_reqs
@@ -286,28 +288,33 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
             scheduler_metadata = self.scheduler_buffers.setdefault(graph_key, {})
         else:
             scheduler_metadata = {}
-        for spec in self.scheduler_specs:
-            tiling = self._get_scheduler_metadata(
-                spec=spec,
-                seq_lens=seq_lens,
-                query_start_loc=query_start_loc,
-                block_tables=block_tables,
-                max_query_len=max_query_len,
-                causal=common.causal,
-            )
-            if spec in scheduler_metadata:
-                buffer = scheduler_metadata[spec]
-                if tiling.numel() * tiling.element_size() > buffer.untyped_storage().nbytes():
-                    raise RuntimeError("FA3 scheduler metadata exceeds its graph-stable buffer capacity")
-                self._store_scheduler_metadata(buffer.resize_(tiling.shape), tiling)
-            elif is_graph_capture_size:
-                # 950 metadata appends an int32 KV offset per request. Reserve
-                # that tail once so changing active batch size keeps the address.
-                reserve = self.max_num_reqs * common.seq_lens.element_size()
-                buffer = tiling.new_empty(tiling.numel() + reserve)
-                scheduler_metadata[spec] = self._store_scheduler_metadata(buffer[: tiling.numel()], tiling)
-            else:
-                scheduler_metadata[spec] = tiling
+        if defer_scheduler_metadata:
+            # The target graph refreshes these buffers after preparing this step's lengths.
+            if not is_graph_capture_size or scheduler_metadata.keys() != self.scheduler_specs:
+                raise RuntimeError("FA3 target FULL replay is missing its captured scheduler metadata buffers")
+        else:
+            for spec in self.scheduler_specs:
+                tiling = self._get_scheduler_metadata(
+                    spec=spec,
+                    seq_lens=seq_lens,
+                    query_start_loc=query_start_loc,
+                    block_tables=block_tables,
+                    max_query_len=max_query_len,
+                    causal=common.causal,
+                )
+                if spec in scheduler_metadata:
+                    buffer = scheduler_metadata[spec]
+                    if tiling.numel() * tiling.element_size() > buffer.untyped_storage().nbytes():
+                        raise RuntimeError("FA3 scheduler metadata exceeds its graph-stable buffer capacity")
+                    self._store_scheduler_metadata(buffer.resize_(tiling.shape), tiling)
+                elif is_graph_capture_size:
+                    # 950 metadata appends an int32 KV offset per request. Reserve
+                    # that tail once so changing active batch size keeps the address.
+                    reserve = self.max_num_reqs * common.seq_lens.element_size()
+                    buffer = tiling.new_empty(tiling.numel() + reserve)
+                    scheduler_metadata[spec] = self._store_scheduler_metadata(buffer[: tiling.numel()], tiling)
+                else:
+                    scheduler_metadata[spec] = tiling
         pcp_partitioned = common.pcp_partitioned
         num_decode_tokens = 0
         if pcp_partitioned:
@@ -362,8 +369,11 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
         return buffer.copy_(tiling)
 
     def update_draft_decode_metadata(self, metadata: AscendFlashAttentionMetadata) -> None:
-        # The upstream loop owns the lengths and slot mappings. Record one
-        # scheduler update per distinct layout before FA3 reads this step's KV.
+        self.update_scheduler_metadata(metadata)
+
+    def update_scheduler_metadata(self, metadata: AscendFlashAttentionMetadata) -> None:
+        # Record one scheduler update per distinct layout after the graph has
+        # populated sequence lengths and before attention reads this step's KV.
         # build() can resize the view between batches. Within one captured
         # graph, the batch layout and sequence length bounds are fixed. KV
         # lengths can cross page boundaries, but the scheduler metadata must
