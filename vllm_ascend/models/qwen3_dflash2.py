@@ -444,11 +444,23 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
         return names
 
     def post_process(self, vllm_config: VllmConfig) -> None:
+        from pathlib import Path
+
+        from vllm_ascend.ascend_config import get_dflash2_draft_lm_head
+
+        draft_head = get_dflash2_draft_lm_head(vllm_config)
         if get_rotation_path(vllm_config) is None:
+            if draft_head:
+                raise ValueError("An original DFlash2 draft LM head requires a ModelSlim global_rotation")
             return
+        if draft_head and not Path(draft_head).is_file():
+            raise ValueError("draft_lm_head must point to the original BF16 lm_head.weight safetensors file")
         if not hasattr(self.model, "fc"):
             raise ValueError("DFlash2 with a QuaRot target requires auxiliary hidden states.")
-        align_draft_weights(self, self.model.fc, vllm_config)
+        if draft_head:
+            align_draft_weights(self, self.model.fc, vllm_config, draft_lm_head=draft_head)
+        else:
+            align_draft_weights(self, self.model.fc, vllm_config)
 
     def compute_candidates(
         self, hidden_states: torch.Tensor, *, top_k: int | None = None

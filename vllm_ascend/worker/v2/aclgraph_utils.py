@@ -41,6 +41,7 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+from vllm_ascend.attention.tree_attention.common_tree import TreeShape
 from vllm_ascend.compilation.breakable_aclgraph import BreakableACLGraphWrapper
 from vllm_ascend.compilation.static_kernel import prepare_static_kernels
 from vllm_ascend.compilation.updatable_graph import (
@@ -94,6 +95,8 @@ class AscendGraphManagerMixin:
 
 class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
     """ACL Model Cuda Graph Manager for Ascend NPUs."""
+
+    _tree_shape: TreeShape | None = None
 
     def __init__(
         self,
@@ -151,8 +154,22 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
                 if metadata is not None:
                     metadata.finish()
 
+    def _init_candidates(self) -> None:
+        super()._init_candidates()
+        self._tree_shape = TreeShape.from_config(self.vllm_config)
+        if self._tree_shape is not None:
+            from vllm_ascend.worker.v2.tree_spec_manager import remap_graph_capture_candidates
+
+            remap_graph_capture_candidates(self, self._tree_shape)
+
     def run_fullgraph(self, desc: BatchExecutionDescriptor) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         """Override run_fullgraph to update full graph params in run_fullgraph."""
+        # The same W16 shape may have a second, exact short-index graph.
+        # Its model state owns dispatch after building this step's tree.
+        if self._tree_shape is not None:
+            select = getattr(self.model_runner.model_state, "select_tree_index_graph", None)
+            if select is not None:
+                desc = select(desc)
         num_tokens = desc.num_tokens
         assert self.update_stream is not None
         attn_metadata = self.model_runner.model_state.attn_metadata
@@ -225,22 +242,30 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         model = ModelWithContext(model, device_metadata=metadata)
         # vLLM main supplies a handler for layout-aware PP capture.
         capture_kwargs: dict[str, Any] = {"pp_handler": pp_handler}
+
+        def capture_pass() -> None:
+            super(ModelAclGraphManager, self).capture(
+                model,
+                model_state,
+                input_buffers,
+                intermediate_tensors,
+                block_tables,
+                attn_groups,
+                kv_cache_config,
+                pcp_manager=pcp_manager,
+                use_aux_hidden_state_outputs=use_aux_hidden_state_outputs,
+                lora_capture_hook=lora_capture_hook,
+                progress_bar_desc=progress_bar_desc,
+                **capture_kwargs,
+            )
+
         try:
             with communicator_switch():
-                super().capture(
-                    model,
-                    model_state,
-                    input_buffers,
-                    intermediate_tensors,
-                    block_tables,
-                    attn_groups,
-                    kv_cache_config,
-                    pcp_manager=pcp_manager,
-                    use_aux_hidden_state_outputs=use_aux_hidden_state_outputs,
-                    lora_capture_hook=lora_capture_hook,
-                    progress_bar_desc=progress_bar_desc,
-                    **capture_kwargs,
-                )
+                capture_pass()
+                if self._tree_shape is not None:
+                    capture_extra = getattr(model_state, "capture_tree_index_graphs", None)
+                    if capture_extra is not None:
+                        capture_extra(self, capture_pass)
                 # Draft warmup can overwrite global and rank-local lengths still in use on the target stream.
                 # TODO(vLLM 0.37): Revisit this wait once target and draft use separate dummy buffers.
                 if pcp_manager is not None and self._draft_prefill_reuses_pcp_inputs():

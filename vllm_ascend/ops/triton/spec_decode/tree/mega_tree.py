@@ -1,10 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Fused DFlash2 scoring and budgeted best-first search."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
 
 import torch
 from vllm.triton_utils import tl, triton
 
 from vllm_ascend.ops.triton.triton_utils import _resolve_triton_ascend_op
+
+if TYPE_CHECKING:
+    from vllm_ascend.worker.v2.spec_decode.tree.layout import TreeLayout
 
 index_select_simd = _resolve_triton_ascend_op("index_select_simd")
 
@@ -82,7 +90,12 @@ def _build_tree_best_first_kernel(
     values,
     slot_ids,
     out_tokens,
+    out_depths,
     out_parents,
+    out_num_nodes_ptr,
+    out_visibility_ptr,
+    out_first,
+    out_sibling,
     budget,
     token_stride,
     DRAFT_DEPTH: tl.constexpr,
@@ -90,7 +103,9 @@ def _build_tree_best_first_kernel(
     NUM_SORTED_CHILDREN: tl.constexpr,
     LANES: tl.constexpr,
     ID_BLOCK: tl.constexpr,
+    WRITE_LAYOUT: tl.constexpr,
 ):
+    """Expand the highest-scoring edge and write the caller's topology format."""
     req = tl.program_id(0)
     ids += req * DRAFT_DEPTH * NUM_CANDIDATES_PER_DEPTH
     values += req * DRAFT_DEPTH * NUM_CANDIDATES_PER_DEPTH * NUM_SORTED_CHILDREN
@@ -100,6 +115,10 @@ def _build_tree_best_first_kernel(
     prefixes = tl.full((LANES,), 0.0, tl.float32)
     cursors = tl.full((LANES,), 0, tl.int32)
     descriptor = tl.full((LANES,), 0, tl.int32)
+    if WRITE_LAYOUT:
+        word = tl.arange(0, LANES // 32)
+        first = tl.full((LANES,), -1, tl.int32)
+        masks = tl.full((LANES // 32, LANES), 0, tl.uint32)
     # Child row probabilities are sorted. Adding the same prefix preserves
     # this order. Rounded ties are resolved in favor of the earlier child.
     for node in tl.range(1, budget + 1):
@@ -125,6 +144,16 @@ def _build_tree_best_first_kernel(
         cursors = tl.where(lane == node, row, tl.where(own, cursor + 1, cursors))
         prefixes = tl.where(lane == node, best, prefixes)
         record = depth * NUM_CANDIDATES_PER_DEPTH + slot + ID_BLOCK * parent
+        if WRITE_LAYOUT:
+            previous = tl.sum(tl.where(own, first, 0), 0)
+            first = tl.where(own, node, first)
+            # Parent IDs use the lane capacity as their radix. The final node
+            # never becomes a parent, even when its ID equals LANES.
+            record += ID_BLOCK * LANES * (previous + 1)
+            inherited = tl.sum(tl.where(lane[None, :] + 1 == parent, masks, 0), 1).to(tl.uint32)
+            bit = tl.full((), 1, tl.uint32) << ((node - 1) % 32)
+            visible = inherited | tl.where(word == (node - 1) // 32, bit, 0)
+            masks = tl.where(lane[None, :] == node - 1, visible[:, None], masks)
         descriptor = tl.where(lane == node - 1, record, descriptor)
 
     token_index = descriptor % ID_BLOCK
@@ -132,11 +161,34 @@ def _build_tree_best_first_kernel(
     ids_ub = tl.load(ids + all_tokens, all_tokens < DRAFT_DEPTH * NUM_CANDIDATES_PER_DEPTH, other=0).to(tl.int32)
     valid = lane < budget
     tl.store(out_tokens + req * token_stride + lane, tl.gather(ids_ub, token_index, 0), valid)
-    tl.store(out_parents + req * (budget + 1) + lane + 1, descriptor // ID_BLOCK, valid)
+    if WRITE_LAYOUT:
+        tl.store(out_depths + req * budget + lane, token_index // NUM_CANDIDATES_PER_DEPTH + 1, valid)
+        tl.store(out_parents + req * budget + lane, descriptor // ID_BLOCK % LANES, valid)
+        tl.store(out_num_nodes_ptr + req, budget)
+        out_first += req * (budget + 1)
+        out_sibling += req * (budget + 1)
+        tl.store(out_first + lane, first, valid)
+        tl.store(out_first + budget, -1)
+        sibling = descriptor // (ID_BLOCK * LANES) - 1
+        tl.store(out_sibling + lane, tl.where(lane == 0, -1, tl.gather(sibling, tl.maximum(lane - 1, 0), 0)), valid)
+        tl.store(out_sibling + budget, tl.sum(tl.where(lane == budget - 1, sibling, 0), 0))
+        bits = tl.arange(0, 32)
+        for w in tl.static_range(LANES // 32):
+            columns = w * 32 + bits
+            mask_word = tl.sum(tl.where(word[:, None] == w, masks, 0), 0).to(tl.uint32)
+            visibility = (mask_word[:, None] >> bits[None, :]) & 1
+            tl.store(
+                out_visibility_ptr + (req * budget + lane[:, None]) * budget + columns[None, :],
+                visibility,
+                valid[:, None] & (columns[None, :] < budget),
+            )
+    else:
+        # The generic parent table owns column zero and initializes it itself.
+        tl.store(out_parents + req * (budget + 1) + lane + 1, descriptor // ID_BLOCK, valid)
 
 
-def build_tree_from_sorted_child_scores(
-    candidate_token_ids, sorted_child_log_probs, sorted_child_candidate_slots, tokens, parents
+def _build_tree_from_sorted_child_scores(
+    candidate_token_ids, sorted_child_log_probs, sorted_child_candidate_slots, tokens, parents, layout
 ):
     requests, depth, candidates = candidate_token_ids.shape
     budget = tokens.shape[1]
@@ -145,7 +197,12 @@ def build_tree_from_sorted_child_scores(
         sorted_child_log_probs,
         sorted_child_candidate_slots,
         tokens,
+        None if layout is None else layout.depths,
         parents,
+        None if layout is None else layout.num_nodes,
+        None if layout is None else layout.visibility.view(torch.int8),
+        None if layout is None else layout.first_child,
+        None if layout is None else layout.next_sibling,
         budget,
         tokens.stride(0),
         depth,
@@ -153,8 +210,44 @@ def build_tree_from_sorted_child_scores(
         sorted_child_log_probs.shape[-1],
         max(32, triton.next_power_of_2(budget)),
         triton.next_power_of_2(depth * candidates),
+        layout is not None,
         enable_auto_bind_sub_block=False,
     )
+
+
+def build_tree_from_sorted_child_scores(
+    candidate_token_ids, sorted_child_log_probs, sorted_child_candidate_slots, tokens, parents
+):
+    """Write selected tokens and parents in a root-inclusive parent table."""
+    _build_tree_from_sorted_child_scores(
+        candidate_token_ids, sorted_child_log_probs, sorted_child_candidate_slots, tokens, parents, None
+    )
+
+
+def build_tree_layout_from_sorted_child_scores(
+    candidate_token_ids, sorted_child_log_probs, sorted_child_candidate_slots, layout: TreeLayout
+) -> TreeLayout:
+    """Write selected tokens, depth, visibility, and traversal links in place."""
+    _build_tree_from_sorted_child_scores(
+        candidate_token_ids, sorted_child_log_probs, sorted_child_candidate_slots, layout.tokens, layout.parents, layout
+    )
+    return layout
+
+
+def _rank_dflash2_edges(
+    candidate_ids,
+    unary_logits,
+    projected_hidden,
+    root_token_ids,
+    predecessor_codebook,
+    successor_codebook,
+    width,
+):
+    corrections = _compute_dflash2_transition_bias(
+        candidate_ids, projected_hidden, root_token_ids, predecessor_codebook, successor_codebook
+    )
+    scores = corrections.float() + unary_logits.float().unsqueeze(2)
+    return torch.topk(torch.log_softmax(scores, dim=-1), width, dim=-1, sorted=True)
 
 
 def build_dflash2_tree(
@@ -167,12 +260,29 @@ def build_dflash2_tree(
     tokens,
     parents,
 ):
-    """Fill each request's configured budget from its normalized transition rows."""
-    corrections = _compute_dflash2_transition_bias(
-        candidate_ids, projected_hidden, root_token_ids, predecessor_codebook, successor_codebook
-    )
-    scores = corrections.float() + unary_logits.float().unsqueeze(2)
+    """Fill the configured budget from normalized DFlash2 transition rows."""
     # A parent can contribute at most one sibling per available output slot.
     width = min(candidate_ids.shape[-1], tokens.shape[1])
-    values, slots = torch.topk(torch.log_softmax(scores, dim=-1), width, dim=-1, sorted=True)
+    values, slots = _rank_dflash2_edges(
+        candidate_ids, unary_logits, projected_hidden, root_token_ids, predecessor_codebook, successor_codebook, width
+    )
     return build_tree_from_sorted_child_scores(candidate_ids, values, slots, tokens, parents)
+
+
+def build_dflash2_tree_layout(
+    candidate_ids,
+    unary_logits,
+    projected_hidden,
+    root_token_ids,
+    predecessor_codebook,
+    successor_codebook,
+    layout: TreeLayout,
+) -> TreeLayout:
+    """Fill the draft budget and its branch visibility and traversal links."""
+    # At most B siblings per row can be selected. Sorting a whole lane bucket
+    # shares the compiled kernel between budgets, including non-power-of-two B.
+    width = min(candidate_ids.shape[-1], max(32, triton.next_power_of_2(layout.tokens.shape[1])))
+    values, slots = _rank_dflash2_edges(
+        candidate_ids, unary_logits, projected_hidden, root_token_ids, predecessor_codebook, successor_codebook, width
+    )
+    return build_tree_layout_from_sorted_child_scores(candidate_ids, values, slots, layout)

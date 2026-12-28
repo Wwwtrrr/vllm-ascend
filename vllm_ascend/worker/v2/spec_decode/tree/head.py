@@ -7,6 +7,7 @@ import torch
 
 if TYPE_CHECKING:
     from vllm_ascend.models.qwen3_dflash2 import DFlash2Qwen3ForCausalLM
+    from vllm_ascend.worker.v2.spec_decode.tree.layout import TreeLayout
 
 
 # TODO(vllm-project/vllm#71962): [PATCH] Track TreeHead.draft signature changes while retaining the NPU selector.
@@ -52,25 +53,33 @@ class MegaTreeHead:
         best-first builder is deterministic and does not use them.
         """
         del logits, seeds, temperature, sample_pos, sample_idx_mapping, use_fp64_gumbel
+        from vllm_ascend.ops.triton.spec_decode.tree.mega_tree import build_dflash2_tree
+
+        build_dflash2_tree(*self._tree_inputs(hidden, root), drafts, parent)
+
+    def build_layout(self, hidden: torch.Tensor, root: torch.Tensor, out: "TreeLayout") -> "TreeLayout":
+        """Build GLM's branch links and ancestry alongside proposal tokens."""
+        from vllm_ascend.ops.triton.spec_decode.tree.mega_tree import build_dflash2_tree_layout
+
+        return build_dflash2_tree_layout(*self._tree_inputs(hidden, root), out)
+
+    def _tree_inputs(
+        self, hidden: torch.Tensor, root: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         num_reqs, depth, _ = hidden.shape
         candidate_ids, unary_logits = self.compute_candidates(
             hidden.reshape(num_reqs * depth, -1), top_k=self.candidate_size
         )
         candidate_ids = candidate_ids.view(num_reqs, depth, self.candidate_size)
         unary_logits = unary_logits.view_as(candidate_ids)
-        projected_hidden = hidden
         root_token_ids = root.reshape(num_reqs)
-        from vllm_ascend.ops.triton.spec_decode.tree.mega_tree import build_dflash2_tree
-
         # Ascend's unquantized GEMM expects a matrix during graph capture.
-        projected = self.hidden_projection(projected_hidden.flatten(0, 1)).view(*projected_hidden.shape[:-1], -1)
-        build_dflash2_tree(
+        projected = self.hidden_projection(hidden.flatten(0, 1)).view(*hidden.shape[:-1], -1)
+        return (
             candidate_ids.contiguous(),
             unary_logits.contiguous(),
             projected.contiguous(),
             root_token_ids.contiguous(),
             self.predecessor_codebook,
             self.successor_codebook,
-            drafts,
-            parent,
         )
