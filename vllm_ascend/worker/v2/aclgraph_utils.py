@@ -53,6 +53,7 @@ from vllm_ascend.compilation.updatable_graph import (
 )
 from vllm_ascend.utils import use_updatable_graph
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
+from vllm_ascend.worker.v2.spec_decode.leagle_target_inputs import LEagleTargetInputGraph
 from vllm_ascend.worker.v2.utils import communicator_switch
 
 
@@ -164,6 +165,7 @@ class ModelAclGraphManager(ModelCudaGraphManager):
             ubatch_runner=ubatch_runner,
         )
         self.breakable_cg_runner: BreakableACLGraphWrapper | None = None
+        self.leagle_target_inputs: LEagleTargetInputGraph | None = None
         self.model_runner = model_runner
         self.update_stream = self.model_runner.update_stream
         self.capture_sizes = collect_sorted_captured_token_sizes(self._capture_descs)
@@ -173,6 +175,11 @@ class ModelAclGraphManager(ModelCudaGraphManager):
     def init_breakable_cg_runner(self, model: nn.Module) -> None:
         if self.breakable_cg_runner is None:
             self.breakable_cg_runner = BreakableACLGraphWrapper(model, self.vllm_config)
+
+    def _prepare_fullgraph_inputs(self, desc: BatchExecutionDescriptor) -> None:
+        target_inputs = self.leagle_target_inputs
+        if target_inputs is not None and target_inputs.supports(desc):
+            target_inputs.prepare(desc)
 
     def run_fullgraph(self, desc: BatchExecutionDescriptor) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         """Override run_fullgraph to update full graph params in run_fullgraph."""
@@ -274,6 +281,9 @@ class ModelAclGraphManager(ModelCudaGraphManager):
     ) -> None:
         """Capture CUDA graphs for model forward pass."""
         metadata = getattr(model_state, "device_metadata", None)
+        target_inputs = self.leagle_target_inputs
+        if target_inputs is not None:
+            target_inputs.prepare_dummy()
         model = ModelWithContext(model, device_metadata=metadata)
         pcp_manager = getattr(self.model_runner, "pcp_manager", None)
         if pcp_manager is not None:
@@ -283,7 +293,7 @@ class ModelAclGraphManager(ModelCudaGraphManager):
             )
         try:
             with communicator_switch():
-                return super().capture(
+                super().capture(
                     model,
                     model_state,
                     input_buffers,
@@ -297,6 +307,8 @@ class ModelAclGraphManager(ModelCudaGraphManager):
                     lora_capture_hook=lora_capture_hook,
                     progress_bar_desc=progress_bar_desc,
                 )
+                if target_inputs is not None and any(target_inputs.supports(desc) for desc in self.graphs):
+                    logger.info_once("LEAGLE target input preparation captured in the FIA FULL target graph.")
         finally:
             # Input preparation can fail before ModelWithContext.forward runs.
             if metadata is not None:

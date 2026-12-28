@@ -33,10 +33,10 @@ from vllm.logger import logger
 from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import async_tensor_h2d as async_copy_to_gpu
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
+from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheSpec
 from vllm.v1.worker.dp_utils import skip_dp_coordination
 from vllm.v1.worker.gpu import model_runner as vllm_model_runner
-from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor, ModelCudaGraphManager
 from vllm.v1.worker.gpu.eplb_utils import step_eplb_after
 from vllm.v1.worker.gpu.input_batch import (
     combine_sampled_and_draft_tokens,
@@ -116,6 +116,7 @@ from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 from vllm_ascend.worker.v2.pp_transport import resolve_spec_pp_support
 from vllm_ascend.worker.v2.spec_decode import init_speculator
 from vllm_ascend.worker.v2.spec_decode.eagle.speculator import AscendEagleSpeculator
+from vllm_ascend.worker.v2.spec_decode.leagle_target_inputs import LEagleTargetInputGraph
 from vllm_ascend.worker.v2.states import AscendRequestState
 from vllm_ascend.worker.v2.utils import (
     AscendV2KVBlockZeroer,
@@ -447,6 +448,8 @@ class NPUModelRunner(GPUModelRunner):
                 self.model_state.pcp_manager = self.pcp_manager
                 if self.speculator is not None:
                     self.speculator.pcp_manager = self.pcp_manager
+        if self.ascend_config.leagle_target_input_full_graph:
+            self._init_leagle_target_input_graph()
         bind_dspark_context_receiver(
             self.vllm_config,
             sparse_offload_enabled=sparse_cfg.enabled,
@@ -533,6 +536,45 @@ class NPUModelRunner(GPUModelRunner):
         for layer_name in manager.offload_layer_names:
             layer = self.compilation_config.static_forward_context[layer_name]
             layer.impl.bind_copy_sfa_kv_cache(manager, layer_name)
+
+    def _init_leagle_target_input_graph(self) -> None:
+        option = "additional_config.leagle_target_input_full_graph"
+        if not hasattr(ModelCudaGraphManager, "_prepare_fullgraph_inputs"):
+            raise ValueError(f"{option} requires the matching vLLM target graph hook.")
+        manager = self.cudagraph_manager
+        if (
+            self.model_config.enforce_eager
+            or not isinstance(manager, ModelAclGraphManager)
+            or not manager.cudagraph_mode.has_full_cudagraphs()
+        ):
+            raise ValueError(f"{option} requires FULL target graph capture.")
+        if (
+            self.vllm_config.scheduler_config.async_scheduling
+            or self.adaptive_verification is not None
+            or self.use_pp
+            or self.pcp_manager is not None
+            or self.dcp_size != 1
+            or self.vllm_config.kv_transfer_config is not None
+            or self.ascend_config.sparse_kv_offload_config.enabled
+        ):
+            raise ValueError(
+                f"{option} requires synchronous scheduling without adaptive verification, "
+                "PP, CP or KV transfer/offload."
+            )
+        if (
+            self.model_config.hf_text_config.model_type != "qwen3"
+            or self.block_tables.num_kv_cache_groups != 1
+            or not all(
+                group.backend is AscendAttentionBackend
+                and type(group.kv_cache_spec) is FullAttentionSpec
+                and group.kv_cache_spec.sliding_window is None
+                and group.kv_cache_spec.dtype in (torch.bfloat16, torch.float16)
+                for groups in self.attn_groups
+                for group in groups
+            )
+        ):
+            raise ValueError(f"{option} requires a dense Qwen3 target with a single BF16/FP16 FIA KV cache group.")
+        manager.leagle_target_inputs = LEagleTargetInputGraph(self.block_tables, self.input_buffers)
 
     @torch.inference_mode()
     def capture_model(self, *, profile_only: bool = False) -> int:
@@ -803,7 +845,17 @@ class NPUModelRunner(GPUModelRunner):
 
         num_scheduled_tokens_np = batch_req_state.num_scheduled_tokens
         idx_mapping_np = batch_req_state.idx_mapping_np
-        idx_mapping = async_copy_to_gpu(idx_mapping_np, device=self.device)
+        target_input_graph = getattr(self.cudagraph_manager, "leagle_target_inputs", None)
+        target_inputs_in_graph = (
+            target_input_graph is not None
+            and target_input_graph.supports(batch_desc)
+            and batch_desc in self.cudagraph_manager.graphs
+        )
+        if target_inputs_in_graph:
+            assert target_input_graph is not None
+            idx_mapping = target_input_graph.stage(idx_mapping_np)
+        else:
+            idx_mapping = async_copy_to_gpu(idx_mapping_np, device=self.device)
         num_reqs = len(req_ids)
 
         num_valid_tokens = num_scheduled_tokens_np
@@ -1023,6 +1075,7 @@ class NPUModelRunner(GPUModelRunner):
             # extra attributes for ascend npus.
             seq_lens_np=self.input_buffers.seq_lens_np,
             attn_state=attn_state,
+            leagle_target_inputs_in_graph=target_inputs_in_graph,
         )
         # vLLM main (#57980) dropped the module-level maybe_partition_pcp_batch
         # helper; PCPManager.partition_batch now takes the batch descriptor.
@@ -1045,9 +1098,21 @@ class NPUModelRunner(GPUModelRunner):
         # only feeds FastPrefillHelper, which this Ascend path does not use.
         return self._prepare_inputs_impl(scheduler_output, batch_req_state, batch_desc)
 
+    def prepare_attn(self, input_batch: AscendInputBatch) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
+        if not input_batch.leagle_target_inputs_in_graph:
+            return super().prepare_attn(input_batch)
+        # FIA binds these addresses now. The captured prefix fills them before attention.
+        num_reqs = input_batch.num_reqs_after_padding
+        block_tables = tuple(table[:num_reqs] for table in self.block_tables.input_block_tables)
+        slot_mappings = self.block_tables.slot_mappings[:, : input_batch.num_tokens_after_padding]
+        return block_tables, slot_mappings
+
     def prepare_dummy_attn(
         self, input_batch: AscendInputBatch, valid_state_slots: bool = False
     ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
+        target_input_graph = getattr(getattr(self, "cudagraph_manager", None), "leagle_target_inputs", None)
+        if target_input_graph is not None:
+            target_input_graph.prepare_dummy()
         block_tables, slot_mappings = super().prepare_dummy_attn(
             input_batch,
             valid_state_slots=valid_state_slots,

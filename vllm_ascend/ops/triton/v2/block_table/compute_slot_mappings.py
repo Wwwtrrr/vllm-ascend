@@ -30,12 +30,21 @@ def _compute_slot_mappings_kernel(
     BLOCK_TABLE_WINDOW_SIZE: tl.constexpr,
     slot_mapping_enabled=None,
     HAS_SLOT_MAPPING_ENABLED: tl.constexpr = False,
+    actual_num_reqs_ptr=None,
+    HAS_ACTUAL_NUM_REQS: tl.constexpr = False,
 ):
     group_id = tl.program_id(0)
     batch_idx = tl.program_id(1)
     slot_mapping_ptr = slot_mappings_ptr + group_id * slot_mappings_stride
 
-    if batch_idx == tl.num_programs(1) - 1:
+    actual_num_reqs = tl.num_programs(1) - 1
+    if HAS_ACTUAL_NUM_REQS:
+        actual_num_reqs = tl.load(actual_num_reqs_ptr).to(tl.int32)
+        # Negative count keeps slots prepared by the ordinary dummy path.
+        if actual_num_reqs < 0 or batch_idx > actual_num_reqs:
+            return
+
+    if batch_idx == actual_num_reqs:
         actual_num_tokens = tl.load(query_start_loc + batch_idx)
         for i in range(actual_num_tokens, max_num_tokens, TRITON_BLOCK_SIZE):
             offset = i + tl.arange(0, TRITON_BLOCK_SIZE)

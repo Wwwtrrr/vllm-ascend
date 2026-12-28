@@ -198,6 +198,24 @@ memory before increasing them. Cached K/V requires fixed runtime RoPE scaling.
 These changes do not add paged FIA attention. Training chunked loss and DDP
 remain training-repository settings, not vLLM/Ascend serving options.
 
+## Target input preparation in the FULL graph
+
+For a dense Qwen3 target using BF16/FP16 FIA on Model Runner V2, set
+`additional_config={"leagle_target_input_full_graph": True}` on `LLM`.
+Use `enforce_eager=False`, `async_scheduling=False`, and a compilation mode
+with FULL target graphs. This switch is off by default and is independent of
+the draft LM-head dtype, the candidate head, and the L2 option.
+
+The target graph gathers the dense block table and fills the KV slot mapping
+before model forward, including when a replay contains padded requests. FIA
+still receives its CPU sequence lengths and replay parameter updates. Batches
+that use eager or PIECEWISE execution keep their ordinary preparation path.
+Hybrid attention targets, adaptive verification, PP, CP, and KV
+transfer/offload are outside this path's scope.
+
+The worker logs `LEAGLE target input preparation captured in the FIA FULL target graph.`
+after capturing a supported target graph.
+
 ## Tensor-parallel LEAGLE
 
 Target and draft use the same TP group. For two NPUs:

@@ -433,6 +433,7 @@ class AscendConfig:
             "enable_pcp_embedding_lmhead_weight_sharding": true,
             "draft_window_size": null,
             "dspark_lm_head_quantization": null,
+            "leagle_target_input_full_graph": false,
             "mix_placement": false,
             "pa_shape_list": [],
             "mega_moe_max_tokens": 65536,
@@ -582,6 +583,7 @@ class AscendConfig:
     enable_pcp_embedding_lmhead_weight_sharding: bool = True
     draft_window_size: int | None = None
     dspark_lm_head_quantization: Literal["w8a8"] | None = None
+    leagle_target_input_full_graph: bool = False
     mix_placement: bool = False
     # When non-zero, force the MC2 combine stage's comm quant_mode to this
     # value (e.g. 4 = MXFP float8_e4m3 communication quantization) regardless of the
@@ -682,6 +684,10 @@ class AscendConfig:
     # the max_num_batched_tokens that sequence-parallel writeback corrected).
     def derive_and_validate(self, vllm_config: VllmConfig) -> AscendConfig:
         vc = vllm_config
+        if self.leagle_target_input_full_graph and (
+            not vc.use_v2_model_runner or vc.speculative_config is None or vc.speculative_config.method != "leagle"
+        ):
+            raise ValueError("additional_config.leagle_target_input_full_graph requires LEAGLE and Model Runner V2.")
         if self.dspark_lm_head_quantization is not None:
             spec_config = vc.speculative_config
             draft_config = spec_config.draft_model_config if spec_config is not None else None

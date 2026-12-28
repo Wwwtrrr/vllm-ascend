@@ -82,6 +82,7 @@ class AscendInputBatch(InputBatch):
     attn_state: AscendAttentionState | None = None
     is_dummy: bool = False
     is_cpp_profile: bool = False
+    leagle_target_inputs_in_graph: bool = False
 
     @staticmethod
     def _prepare_cpp_profile_dummy(
