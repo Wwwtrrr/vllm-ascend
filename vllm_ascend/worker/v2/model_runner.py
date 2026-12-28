@@ -41,7 +41,7 @@ from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import async_tensor_h2d as async_copy_to_gpu
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheSpec
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 from vllm.v1.worker.dp_utils import skip_dp_coordination
 from vllm.v1.worker.gpu import model_runner as vllm_model_runner
 from vllm.v1.worker.gpu.attn_utils import get_shared_kv_cache_layers
@@ -79,6 +79,7 @@ from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state, target_attn_groups_without_draft_flashmla
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.attention.mxfp_v_scale import MXFPScalePages
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
@@ -828,16 +829,17 @@ class NPUModelRunner(GPUModelRunner):
                 f"{option} requires synchronous scheduling without adaptive verification, "
                 "PP, CP or KV transfer/offload."
             )
+        layer_specs = _get_layer_kv_cache_specs(self.kv_cache_config)
         if (
             self.model_config.hf_text_config.model_type != "qwen3"
             or self.block_tables.num_kv_cache_groups != 1
-            or not all(
-                group.backend is AscendAttentionBackend
-                and type(group.kv_cache_spec) is FullAttentionSpec
-                and group.kv_cache_spec.sliding_window is None
-                and group.kv_cache_spec.dtype in (torch.bfloat16, torch.float16)
-                for groups in self.attn_groups
-                for group in groups
+            or any(group.backend is not AscendAttentionBackend for groups in self.attn_groups for group in groups)
+            or not layer_specs
+            or any(
+                type(spec) is not FullAttentionSpec
+                or spec.sliding_window is not None
+                or spec.dtype not in (torch.bfloat16, torch.float16)
+                for spec in layer_specs.values()
             )
         ):
             raise ValueError(f"{option} requires a dense Qwen3 target with a single BF16/FP16 FIA KV cache group.")
