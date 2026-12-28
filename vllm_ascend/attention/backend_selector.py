@@ -210,6 +210,32 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
     from vllm.compilation import backends
 
     model_tag = getattr(backends, "model_tag", None)
+    if (
+        model_tag == "backbone"
+        and spec.method == "leagle"
+        and "Qwen3ForCausalLM" in (config.model_config.hf_config.architectures or ())
+    ):
+        requested = get_ascend_config().leagle_target_device_fa3
+        if requested is False:
+            return False
+        if requested is True:
+            dtype = {torch.float16: "float16", torch.bfloat16: "bfloat16"}.get(selector.dtype)
+            if (
+                dtype is None
+                or not 0 < selector.head_size <= 256
+                or selector.kv_cache_dtype not in (None, "auto", dtype)
+                or config.cache_config.cache_dtype not in ("auto", dtype)
+                or selector.block_size not in (None, 128)
+                or selector.use_pcp
+                or getattr(selector, "use_hisparse", False)
+                or not _validate_fa3_common_constraints(config, selector)
+                or not _validate_fa3_global_constraints(config, allow_local_draft=False)
+            ):
+                raise ValueError(
+                    "additional_config.leagle_target_device_fa3 requires dense FA3 attention "
+                    "with matching FP16/BF16 Q and KV dtypes and block_size=128."
+                )
+            return True
     target_hf_config = getattr(getattr(spec, "target_model_config", None), "hf_config", None)
     if (
         model_tag == "dspark_head"

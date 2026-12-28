@@ -10,7 +10,12 @@ from vllm_ascend.attention.context_parallel.generic_dcp import (
     get_producer_dcp_validator,
     validate_producer_dcp_config,
 )
-from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
+from vllm_ascend.device.hardware_profile import (
+    DeviceAdaptorFamily,
+    FlashAttentionNpu3Model,
+    HardwareCapability,
+    get_current_hardware_profile,
+)
 from vllm_ascend.utils import (
     enable_sfa_dcp,
     enable_sp,
@@ -286,6 +291,79 @@ def _validate_finegrained_tp_config(vllm_config: VllmConfig, ascend_config: Asce
         )
 
 
+def _validate_leagle_target_device_fa3(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:
+    requested = ascend_config.leagle_target_device_fa3
+    if requested is None:
+        return
+
+    option = "additional_config.leagle_target_device_fa3"
+    spec = vllm_config.speculative_config
+    target = vllm_config.model_config
+    if spec is None or spec.method != "leagle" or target is None or target.architecture != "Qwen3ForCausalLM":
+        raise ValueError(f"{option} requires a Qwen3ForCausalLM target with LEAGLE speculation.")
+    if not requested:
+        return
+    if ascend_config.leagle_target_input_full_graph:
+        raise ValueError(f"{option} cannot be combined with the FIA-only leagle_target_input_full_graph.")
+
+    from importlib import util
+    from importlib.metadata import PackageNotFoundError, version
+
+    from packaging.version import InvalidVersion, Version
+    from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
+
+    compilation = vllm_config.compilation_config
+    if (
+        target.enforce_eager
+        or compilation.cudagraph_mode is None
+        or not compilation.cudagraph_mode.has_full_cudagraphs()
+        or ascend_config.xlite_graph_config.enabled
+        or is_breakable_cudagraph_enabled(compilation)
+    ):
+        raise ValueError(f"{option} requires the standard FULL target graph path.")
+
+    profile = get_current_hardware_profile()
+    if (
+        not profile.supports(HardwareCapability.FLASH_ATTN_NPU_3)
+        or FlashAttentionNpu3Model.QWEN not in profile.flash_attn_npu_3_models
+    ):
+        raise ValueError(f"{option} requires the A2/A3 Qwen FA3 hardware profile.")
+
+    parallel = vllm_config.parallel_config
+    attention = vllm_config.attention_config
+    cache = vllm_config.cache_config
+    if (
+        parallel.pipeline_parallel_size != 1
+        or parallel.prefill_context_parallel_size != 1
+        or parallel.decode_context_parallel_size != 1
+        or parallel.use_ubatching
+        or ascend_config.kvpp_config.size != 1
+        or vllm_config.kv_transfer_config is not None
+        or cache.kv_offloading_size is not None
+        or cache.enable_extensible_kv_cache
+        or ascend_config.sparse_kv_offload_config.enabled
+        or spec.enable_adaptive_verification
+    ):
+        raise ValueError(f"{option} requires PP/PCP/DCP/KVPP=1 with fixed local KV and regular verification.")
+    if (
+        attention.backend is not None
+        or attention.backend_per_kind
+        or attention.hisparse_config is not None
+        or (ascend_config.rl_config.enabled and ascend_config.rl_config.enable_training_consistency)
+    ):
+        raise ValueError(f"{option} requires standard attention backend selection.")
+    if cache.user_specified_block_size and cache.block_size != 128:
+        raise ValueError(f"{option} requires block_size=128.")
+
+    try:
+        # Older wheels read long-KV FlashDecode lengths on the host during capture.
+        has_device_dispatch = Version(version("flash-attn-npu")) >= Version("0.5.1.post1")
+    except (InvalidVersion, PackageNotFoundError):
+        has_device_dispatch = False
+    if not has_device_dispatch or util.find_spec("flash_attn_npu_3") is None:
+        raise ValueError(f"{option} requires flash-attn-npu >= 0.5.1.post1 with the flash_attn_npu_3 extension.")
+
+
 def validate_features(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:
     """Validation hook: run feature checks, read-only by default.
 
@@ -307,6 +385,7 @@ def validate_features(vllm_config: VllmConfig, ascend_config: AscendConfig) -> N
     _validate_mooncake_connector_v1_role(vllm_config)
     _validate_hisparse_config(vllm_config, ascend_config)
     _validate_finegrained_tp_config(vllm_config, ascend_config)
+    _validate_leagle_target_device_fa3(vllm_config, ascend_config)
 
     from vllm_ascend.quantization.methods.kv_cache.turboquant.config import validate_turboquant
 

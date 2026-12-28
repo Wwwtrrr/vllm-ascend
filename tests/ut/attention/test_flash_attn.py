@@ -379,6 +379,45 @@ def test_qwen_dflash2_fa3_routing(monkeypatch, dflash2_config, target, draft, ta
 
 
 @pytest.mark.parametrize(
+    ("device", "requested", "tag", "kv_dtype", "expected"),
+    [
+        ("A2", None, "backbone", "auto", FIA),
+        ("A2", True, "backbone", "auto", FA3),
+        ("A2", True, "leagle", "auto", FIA),
+        ("A2", True, "backbone", "float16", None),
+        ("A3", None, "backbone", "auto", FA3),
+        ("A3", False, "backbone", "auto", FIA),
+        ("A3", True, "backbone", "auto", FA3),
+    ],
+)
+def test_leagle_target_device_fa3_routing(monkeypatch, dflash2_config, device, requested, tag, kv_dtype, expected):
+    from vllm_ascend.attention import backend_selector
+    from vllm_ascend.device.hardware import AscendDeviceType
+    from vllm_ascend.device.hardware_profile import get_hardware_profile
+
+    config = dflash2_config
+    config.model_config.hf_config.architectures = ["Qwen3ForCausalLM"]
+    config.speculative_config.method = "leagle"
+    config.speculative_config.target_model_config = config.model_config
+    config.speculative_config.draft_model_config.architectures = ["LEagleDraftModel"]
+    profile = get_hardware_profile(AscendDeviceType[device])
+    monkeypatch.setattr("vllm.config.get_current_vllm_config_or_none", lambda: config)
+    monkeypatch.setattr("vllm.compilation.backends.model_tag", tag)
+    monkeypatch.setattr(backend_selector, "get_current_hardware_profile", lambda: profile)
+    monkeypatch.setattr(backend_selector, "_validate_fa3_backend", lambda *_: False)
+    monkeypatch.setattr(
+        backend_selector, "get_ascend_config", lambda: SimpleNamespace(leagle_target_device_fa3=requested)
+    )
+    monkeypatch.setattr(backend_selector, "util", SimpleNamespace(find_spec=lambda _: object()))
+    selector = AttentionSelectorConfig(head_size=128, dtype=torch.bfloat16, kv_cache_dtype=kv_dtype, block_size=128)
+    if expected is None:
+        with pytest.raises(ValueError, match="matching FP16/BF16"):
+            _select_attn_backend_cls(selector)
+    else:
+        assert _select_attn_backend_cls(selector) == expected
+
+
+@pytest.mark.parametrize(
     "field,value",
     [
         ("method", "eagle3"),

@@ -227,6 +227,22 @@ transfer/offload are outside this path's scope.
 The worker logs `LEAGLE target input preparation captured in the FIA FULL target graph.`
 after capturing a supported target graph.
 
+## Target device-length FA3
+
+For A2/A3 Qwen3 targets using LEAGLE and a standard FULL graph mode, set
+`additional_config={"leagle_target_device_fa3": True}` on `LLM` or pass
+`--additional-config '{"leagle_target_device_fa3":true}'` when serving. Use
+matching BF16 or FP16 query and KV dtypes, 128-token KV blocks and a compatible
+`flash-attn-npu` installation at version `0.5.1.post1` or later. Leave the
+FIA-specific `leagle_target_input_full_graph` option off in this run.
+
+FA3 consumes the verified sequence lengths on the device. The target graph uses
+the native FA3 scheduling metadata in place of the per-layer FIA task updates.
+For an A/B comparison, use `leagle_target_device_fa3=False` for the FIA run and
+keep the rest of the launch configuration fixed. Omit the key to use automatic
+backend selection. Compare target replay, output token agreement, accepted draft
+length and TPOT on the same prompts.
+
 ## Tensor-parallel LEAGLE
 
 Target and draft use the same TP group. For two NPUs:

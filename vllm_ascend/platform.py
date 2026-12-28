@@ -334,6 +334,16 @@ class NPUPlatform(Platform):
         return total_memory
 
     @classmethod
+    def is_attention_backend_selection_cacheable(cls, vllm_config: VllmConfig) -> bool:
+        # The layer-level key omits this override and the model loading scope.
+        spec = vllm_config.speculative_config
+        return (
+            spec is None
+            or spec.method != "leagle"
+            or (vllm_config.additional_config or {}).get("leagle_target_device_fa3") is None
+        )
+
+    @classmethod
     def get_attn_backend_cls(cls, selected_backend, attn_selector_config, num_heads: int | None = None):
         backend = _select_attn_backend_cls(attn_selector_config)
         # Upstream rejects a dtype the selected backend cannot store from

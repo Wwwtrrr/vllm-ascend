@@ -5,9 +5,10 @@
 import __future__
 
 import ast
+import sys
 from contextlib import contextmanager
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
 
@@ -55,6 +56,7 @@ def runner_cls(mamba_state_cls):
             "__init__",
             "_can_skip_spec_cpu_length_sync",
             "initialize_spec_cpu_length_sync",
+            "_enable_leagle_target_device_lengths",
             "postprocess_sampled",
             "postprocess_num_computed_tokens",
             "_update_seq_lens_cpu",
@@ -98,6 +100,7 @@ def runner_cls(mamba_state_cls):
         "get_mamba_cache_mode": get_mamba_cache_mode,
         "QWEN_FA3_TARGETS": {"Qwen3_5ForConditionalGeneration"},
         "contextmanager": contextmanager,
+        "logger": Mock(),
         "np": np,
     }
     utils = ast.parse((source.parents[2] / "utils.py").read_text())
@@ -364,10 +367,65 @@ def test_fa3_draft_cpu_sync_policy(fa3_runner, case):
     assert runner._can_skip_spec_cpu_length_sync() is (case == "fa3")
 
 
-def test_fa3_skips_cpu_snapshot_and_wait(fa3_runner):
+@pytest.fixture
+def leagle_fa3_runner(fa3_runner, monkeypatch):
+    backend = fa3_runner.speculator.attn_groups[0][0].backend
+    builder = type("NativeBuilder", (), {})
+    model_state = type("AscendModelState", (), {})
+    speculator = type("AscendLEagleSpeculator", (), {})
+    implementations = {
+        "vllm_ascend.attention.flash_attention_v3": {
+            "AscendFlashAttentionBackend": backend,
+            "AscendFlashAttentionMetadataBuilder": builder,
+        },
+        "vllm_ascend.worker.v2.model_states.default": {"AscendModelState": model_state},
+        "vllm_ascend.worker.v2.spec_decode.leagle": {"AscendLEagleSpeculator": speculator},
+    }
+    for name, classes in implementations.items():
+        module = ModuleType(name)
+        vars(module).update(classes)
+        monkeypatch.setitem(sys.modules, name, module)
+
     runner = fa3_runner
-    runner.initialize_spec_cpu_length_sync()
-    backend = runner.speculator.attn_groups[0][0].backend
+    runner.model_state = model_state()
+    runner.speculator = speculator()
+    runner.speculator.attn_groups = []
+    runner.speculator.draft_attn_layer_names = set()
+    runner.speculative_config = SimpleNamespace(method="leagle")
+    runner.attn_groups = [[SimpleNamespace(backend=backend, get_metadata_builder=lambda _: builder())]]
+    return runner
+
+
+@pytest.mark.parametrize("case", ["empty", "mixed", "cpu_builder", "alternate_state", "paged_draft", "sync_pp"])
+def test_leagle_device_fa3_rejects_unverified_length_consumers(leagle_fa3_runner, case):
+    runner = leagle_fa3_runner
+    if case == "empty":
+        runner.attn_groups = []
+    elif case == "mixed":
+        runner.attn_groups[0].append(SimpleNamespace(backend=object()))
+    elif case == "cpu_builder":
+        runner.attn_groups[0][0].get_metadata_builder = lambda _: object()
+    elif case == "alternate_state":
+        runner.model_state = object()
+    elif case == "paged_draft":
+        runner.speculator.attn_groups = [[object()]]
+    else:
+        runner.sync_spec_pp_cpu_counts = True
+    with pytest.raises(RuntimeError, match="requires native FA3"):
+        runner._enable_leagle_target_device_lengths()
+    assert not runner._can_skip_spec_cpu_length_sync()
+
+
+@pytest.mark.parametrize("fixture_name", ["fa3_runner", "leagle_fa3_runner"])
+def test_fa3_skips_cpu_snapshot_and_wait(request, fixture_name):
+    runner = request.getfixturevalue(fixture_name)
+    if fixture_name == "leagle_fa3_runner":
+        backend = runner.attn_groups[0][0].backend
+        assert not runner._can_skip_spec_cpu_length_sync()
+        runner._enable_leagle_target_device_lengths()
+    else:
+        backend = runner.speculator.attn_groups[0][0].backend
+        runner.initialize_spec_cpu_length_sync()
     backend.full_cls_name.reset_mock()
     source = Path(__file__).resolve().parents[3] / "vllm_ascend/worker/v2/model_runner.py"
     cls = next(

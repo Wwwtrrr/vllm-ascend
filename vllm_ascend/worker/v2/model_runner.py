@@ -673,6 +673,9 @@ class NPUModelRunner(GPUModelRunner):
             self.kv_connector = MambaCopyKVConnector(self.kv_connector, copy_mamba_state)
 
         self.initialize_spec_cpu_length_sync()
+        self._leagle_target_device_lengths = False
+        if getattr(self.ascend_config, "leagle_target_device_fa3", None) is True:
+            self._enable_leagle_target_device_lengths()
 
         # Only target-model layers determine whether FIA is in use. This flag
         # is used for adaptive verification handling.
@@ -1634,10 +1637,43 @@ class NPUModelRunner(GPUModelRunner):
             for backend in draft_backends
         )
 
+    def _enable_leagle_target_device_lengths(self) -> None:
+        from vllm_ascend.attention.flash_attention_v3 import (
+            AscendFlashAttentionBackend as DeviceFA3Backend,
+        )
+        from vllm_ascend.attention.flash_attention_v3 import AscendFlashAttentionMetadataBuilder
+        from vllm_ascend.worker.v2.model_states.default import AscendModelState
+        from vllm_ascend.worker.v2.spec_decode.leagle import AscendLEagleSpeculator
+
+        # Check the initialized consumers. FIA, hybrid model states, and paged
+        # drafters can still depend on rejection-corrected CPU counts.
+        groups = [group for cache_groups in self.attn_groups for group in cache_groups]
+        if (
+            not groups
+            or any(
+                group.backend is not DeviceFA3Backend
+                or type(group.get_metadata_builder(0)) is not AscendFlashAttentionMetadataBuilder
+                for group in groups
+            )
+            or type(self.model_state) is not AscendModelState
+            or type(self.speculator) is not AscendLEagleSpeculator
+            or bool(self.speculator.attn_groups or self.speculator.draft_attn_layer_names)
+            or self.sync_spec_pp_cpu_counts
+        ):
+            raise RuntimeError(
+                "additional_config.leagle_target_device_fa3 requires native FA3 for every target attention group "
+                "and the standard LEAGLE draft without paged attention."
+            )
+        self._leagle_target_device_lengths = True
+        logger.info_once("LEAGLE target device-length FA3 is active; skipping the speculative CPU length snapshot.")
+
     def _can_skip_spec_cpu_length_sync(self) -> bool:
         """Allow device lengths for supported speculative-decoding paths."""
         if self.sync_spec_pp_cpu_counts:
             return False
+
+        if getattr(self, "_leagle_target_device_lengths", False):
+            return True
 
         if is_deepseek_v41(self.model_config.hf_config):
             spec = self.speculative_config

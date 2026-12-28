@@ -781,6 +781,7 @@ class AscendConfig:
             "enable_pcp_embedding_lmhead_weight_sharding": true,
             "mix_placement": false,
             "pa_shape_list": [],
+            "leagle_target_device_fa3": null,
             "leagle_target_input_full_graph": false,
             "mega_moe_max_tokens": 0,
             "ascend_log_path": "~/ascend/log/vllm_ascend",
@@ -925,6 +926,7 @@ class AscendConfig:
     # model's quant_type, 0 means disabled (use the model's own quant).
     combine_quant_mode: Literal[0, 2, 3, 4] = 0
     pa_shape_list: list[Any] = dataclasses.field(default_factory=list)
+    leagle_target_device_fa3: bool | None = None
     leagle_target_input_full_graph: bool = False
     # Per-rank token capacity after dispatch in the fused MC2/MegaMoe path.
     # MegaMoe (enable_fused_mc2=2/3): passed as the symm buffer's
