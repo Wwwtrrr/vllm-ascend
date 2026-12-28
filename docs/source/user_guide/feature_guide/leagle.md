@@ -207,8 +207,12 @@ with FULL target graphs. This switch is off by default and is independent of
 the draft LM-head dtype, the candidate head, and the L2 option.
 
 The target graph gathers the dense block table and fills the KV slot mapping
-before model forward, including when a replay contains padded requests. FIA
-still receives its CPU sequence lengths and replay parameter updates. Batches
+before model forward, including when a replay contains padded requests. For
+native text-only Qwen3, the same graph also prepares positions, device sequence
+lengths, sampled/draft input IDs, and logits indices and mappings. Qwen3's
+per-layer RoPE uses its own cache, so this path skips the runner's shared RoPE
+buffer update. Prompt token loading and FIA's CPU sequence lengths, metadata
+transfers, and replay parameter updates remain outside the graph. Batches
 that use eager or PIECEWISE execution keep their ordinary preparation path.
 Hybrid attention targets, adaptive verification, PP, CP, and KV
 transfer/offload are outside this path's scope.
