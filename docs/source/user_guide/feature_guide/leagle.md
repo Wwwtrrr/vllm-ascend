@@ -279,30 +279,32 @@ Inference-time decomposition has been removed. Delete the obsolete
 ## Experimental L2 reuse for single-device draft graphs
 
 This experiment lets repeated draft steps reuse more of the decoder weights.
-It keeps the W8A8 vocabulary head and the target model unchanged. The default
-is off. Use an editable checkout and source the CANN 9.2 environment before
-building the optional projection kernel.
+The scoring head uses its native kernels. The default is off. Use an editable
+checkout and source the CANN 9.2 environment before building the optional
+projection kernel.
 
 ```bash
 bash csrc/leagle_l2/build.sh
 export VLLM_ASCEND_LEAGLE_L2=1
 ```
 
-Start a fresh V2 worker with FULL decode graphs, `leagle_lm_head_quantization="w8a8"`
-and the default fused projections, context KV reuse and static draft KV. The
-dense head profile uses 15 speculative tokens. A trained rank-320 SlimSpec head
-supports 7 or 15 speculative tokens with `leagle_candidate_rerank=false`. W8A8
-applies to the rank-320 vocabulary up-projection. Both candidate projections
-use their native kernels, and the cache estimate includes their weights.
+Start a fresh V2 worker with FULL decode graphs and the default fused
+projections, context KV reuse and static draft KV. The dense head profile uses
+15 speculative tokens and requires `leagle_lm_head_quantization="w8a8"`.
+A trained rank-320 SlimSpec head supports 7 or 15 speculative tokens with
+`leagle_candidate_rerank=false`. For BF16 scoring, omit both
+`leagle_lm_head_quantization` and `leagle_release_quantized_source`. Use
+`leagle_lm_head_quantization="w8a8"` to quantize the vocabulary up-projection.
+The cache estimate includes the actual weights for both rank-320 projections.
 Eager execution and unsupported proposal lengths use native projections.
 Look for `LEAGLE L2 draft projections enabled` at startup. Setting the variable
 to 0 and restarting restores native capture.
 
 The model profile covers a single physical Qwen3-4B draft layer visited once
 per token. It expects BF16 decoder projections, hidden width 2,560, FFN width
-9,728, an INT8 scoring head in NZ layout, and graph batches of 1, 2, 4 or 8.
-The dense head uses 151,936 vocabulary rows. The rank-320 head uses the
-checkpoint's draft vocabulary.
+9,728, and graph batches of 1, 2, 4 or 8. The W8A8 scoring head uses NZ layout
+and the BF16 rank-320 head uses ND layout. The dense head uses 151,936
+vocabulary rows. The rank-320 head uses the checkpoint's draft vocabulary.
 Other shapes, multiple devices and missing kernel builds use native projections.
 
 The A3 profile uses 20 Cube cores and a 192 MiB L2 budget. On Ascend 910B (A2),

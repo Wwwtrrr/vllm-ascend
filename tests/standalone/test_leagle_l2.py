@@ -3,6 +3,7 @@
 """CPU coverage for placement, reduction order and fallback without importing the plugin."""
 
 import importlib.util
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -127,6 +128,7 @@ def _draft_state(policy, rank, steps, *, rerank=False, quantized=True, vocab=151
     candidate = (
         SimpleNamespace(
             quantized_up=head if quantized else None,
+            up_proj=None if quantized else SimpleNamespace(weight=weight((vocab, rank), torch.bfloat16)),
             down_proj=SimpleNamespace(weight=weight((rank, 2560), torch.bfloat16)),
         )
         if rank
@@ -165,26 +167,54 @@ def _draft_state(policy, rank, steps, *, rerank=False, quantized=True, vocab=151
         (320, 7, False, True, 32768, True),
         (320, 6, False, True, 151936, False),
         (320, 7, True, True, 151936, False),
-        (320, 7, False, False, 151936, False),
+        (320, 7, False, False, 151936, True),
+        (320, 15, False, False, 32768, True),
+        (320, 7, True, False, 151936, False),
         (640, 7, False, True, 151936, False),
+        (640, 7, False, False, 151936, False),
         (None, 15, False, True, 151936, True),
         (None, 7, False, True, 151936, False),
+        (None, 15, False, False, 151936, False),
     ],
 )
-def test_l2_selects_the_live_quantized_head(policy, rank, steps, rerank, quantized, vocab, expected):
+def test_l2_selects_the_live_scoring_weight(policy, rank, steps, rerank, quantized, vocab, expected):
     state, head = _draft_state(policy, rank, steps, rerank=rerank, quantized=quantized, vocab=vocab)
-    assert policy._eligible_head(state) is (head if expected else None)
+    selected = policy._eligible_head(state)
+    if not expected:
+        assert selected is None
+    elif quantized:
+        assert selected.weight is head.weight_int8
+        assert selected.layout == "FRACTAL_NZ"
+    else:
+        assert selected.weight is state.model.candidate_head.up_proj.weight
+        assert selected.layout == "ND"
 
 
-def test_r320_budget_reserves_both_head_weights(policy):
+@pytest.mark.parametrize("quantized", [True, False])
+def test_r320_budget_reserves_both_head_weights(policy, quantized):
     profile = policy._DeviceProfile(20, 192 * policy._MIB, True)
-    state, head = _draft_state(policy, 320, 7)
+    state, head = _draft_state(policy, 320, 7, quantized=quantized)
     weights = policy._weights(state.model.layers[0], state.model)
     projections = {name: SimpleNamespace(packed=w, bypass=w) for name, w in weights.items()}
-    rollout = policy._CaptureExecution(state, projections, None, profile, head)
+    rollout = policy._CaptureExecution(state, projections, None, profile, policy._eligible_head(state))
     decoder_bytes = sum(weights[k].nbytes for k in ("input", "gate", "down"))
-    candidate_bytes = head.weight_int8.nbytes + state.model.candidate_head.down_proj.weight.nbytes
-    assert rollout.fixed_bytes == decoder_bytes + head.weight_scale.nbytes + candidate_bytes
+    candidate = state.model.candidate_head
+    up_bytes = head.weight_int8.nbytes + head.weight_scale.nbytes if quantized else candidate.up_proj.weight.nbytes
+    assert rollout.fixed_bytes == decoder_bytes + candidate.down_proj.weight.nbytes + up_bytes
+
+
+def test_r320_bf16_nd_head_reaches_kernel_availability_check(policy, monkeypatch, tmp_path, caplog):
+    state, _ = _draft_state(policy, 320, 7, quantized=False)
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(get_npu_format=lambda _: "ND"))
+    npu = SimpleNamespace(
+        current_device=lambda: 0,
+        get_device_name=lambda _: "Ascend910B3",
+        get_device_properties=lambda _: SimpleNamespace(cube_core_num=20, L2_cache_size=96 * policy._MIB),
+    )
+    monkeypatch.setattr(torch, "npu", npu, raising=False)
+    monkeypatch.setattr(policy, "_LIBRARY", tmp_path / "libleagle_l2.so")
+    assert policy.maybe_enable_l2(state) is state
+    assert "LEAGLE L2 kernel unavailable" in caplog.text
 
 
 def test_mode_leaves_unrelated_and_biased_projections_alone(policy):

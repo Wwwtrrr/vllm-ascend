@@ -47,6 +47,12 @@ class _DeviceProfile(NamedTuple):
     pack_cached_weights: bool
 
 
+class _HeadProfile(NamedTuple):
+    weight: torch.Tensor
+    layout: str
+    cache_bytes: int
+
+
 def _device_profile(name: str, properties) -> _DeviceProfile | None:
     cores = getattr(properties, "cube_core_num", 0)
     if name.startswith("Ascend910_93") and cores == _A3_CORES:
@@ -108,44 +114,55 @@ def _eligible_head(state):
     ):
         return None
 
+    down = bf16_up = None
     if model.candidate_head_enabled:
         candidate = model.candidate_head
         if candidate is None or model.candidate_rerank or state.tokens not in _R320_STEPS:
             return None
-        head = candidate.quantized_up
+        quantized_head = candidate.quantized_up
+        if quantized_head is None and candidate.up_proj is not None:
+            bf16_up = candidate.up_proj.weight
         expected_shape = (_R320_RANK, model.draft_vocab_size)
         down = candidate.down_proj.weight
-        if (
-            head is None
-            or down.shape != (_R320_RANK, _HEAD[0])
-            or down.dtype != torch.bfloat16
-            or down.device != head.weight_int8.device
-        ):
+        if down.shape != (_R320_RANK, _HEAD[0]) or down.dtype != torch.bfloat16:
             return None
     else:
         if state.tokens != _STEPS:
             return None
-        head = model.quantized_lm_head
+        quantized_head = model.quantized_lm_head
         expected_shape = _HEAD
 
-    if (
-        head is None
-        or head.weight_int8.shape != expected_shape
-        or head.weight_int8.dtype != torch.int8
-        or head.weight_int8.device.type != "npu"
-    ):
+    if quantized_head is not None:
+        weight = quantized_head.weight_int8
+        if weight.shape != expected_shape or weight.dtype != torch.int8:
+            return None
+        layout = "FRACTAL_NZ"
+        cache_bytes = quantized_head.weight_scale.nbytes
+    else:
+        if bf16_up is None or bf16_up.shape != expected_shape[::-1] or bf16_up.dtype != torch.bfloat16:
+            return None
+        weight = bf16_up
+        layout = "ND"
+        cache_bytes = 0
+
+    if weight.device.type != "npu":
         return None
+    if down is not None:
+        if down.device != weight.device:
+            return None
+        # Both compact scoring weights can compete for L2 with the decoder.
+        cache_bytes += weight.nbytes + down.nbytes
     weights = _weights(model.layers[0], model)
     if all(
         w is not None
         and w.shape == _SHAPES[name]
-        and w.device == head.weight_int8.device
+        and w.device == weight.device
         and w.dtype == torch.bfloat16
         and w.is_contiguous()
         and w.storage_offset() == 0
         for name, w in weights.items()
     ):
-        return head
+        return _HeadProfile(weight, layout, cache_bytes)
     return None
 
 
@@ -247,11 +264,7 @@ class _CaptureExecution:
             t.shape[1] * t.shape[-1] * t.element_size() for pair in execution.prefix_kv for t in pair
         )
         self.bytes = {key: p.packed.nbytes for key, p in projections.items()}
-        scales = head.weight_scale
-        self.fixed_bytes = sum(self.bytes[k] for k in ("input", "gate", "down")) + scales.nbytes
-        if execution.model.candidate_head_enabled:
-            # The compact INT8 head may compete with the decoder for L2 residency.
-            self.fixed_bytes += head.weight_int8.nbytes + execution.model.candidate_head.down_proj.weight.nbytes
+        self.fixed_bytes = sum(self.bytes[k] for k in ("input", "gate", "down")) + head.cache_bytes
 
     def __getattr__(self, key):
         return getattr(self.execution, key)
@@ -276,9 +289,9 @@ def maybe_enable_l2(execution):
     import torch_npu
 
     model = execution.model
-    device = head.weight_int8.device
-    if torch.npu.current_device() != device.index or str(torch_npu.get_npu_format(head.weight_int8)) != "FRACTAL_NZ":
-        _LOG.info("LEAGLE L2 uses native projections when the active device or INT8 head layout differs")
+    device = head.weight.device
+    if torch.npu.current_device() != device.index or str(torch_npu.get_npu_format(head.weight)) != head.layout:
+        _LOG.info("LEAGLE L2 uses native projections when the active device or scoring head layout differs")
         return execution
     device_name = torch.npu.get_device_name(device)
     profile = _device_profile(device_name, torch.npu.get_device_properties(device))
@@ -332,11 +345,12 @@ def maybe_enable_l2(execution):
                 proj.indices.clear()
                 break
     _LOG.info(
-        "LEAGLE L2 draft projections enabled on %s (%d Cube cores, %.1f MiB L2 budget, %d steps, head input width %d)",
+        "LEAGLE L2 draft projections enabled on %s (%d Cube cores, %.1f MiB L2, %d steps, head input width %d, %s)",
         device_name,
         profile.cube_cores,
         profile.l2_bytes / _MIB,
         execution.tokens,
-        head.weight_int8.shape[0],
+        head.weight.shape[0 if head.weight.dtype == torch.int8 else 1],
+        str(head.weight.dtype).removeprefix("torch."),
     )
     return _CaptureExecution(execution, projections, torch_npu, profile, head)
