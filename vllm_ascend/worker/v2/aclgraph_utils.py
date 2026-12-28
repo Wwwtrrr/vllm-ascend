@@ -48,6 +48,7 @@ from vllm_ascend.compilation.updatable_graph import (
     UpdatableGraph,
 )
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
+from vllm_ascend.worker.v2.spec_decode.leagle_target_inputs import LEagleTargetInputGraph
 from vllm_ascend.worker.v2.utils import communicator_switch
 
 
@@ -114,6 +115,7 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
             ubatch_runner=ubatch_runner,
         )
         self.breakable_cg_runner: BreakableACLGraphWrapper | None = None
+        self.leagle_target_inputs: LEagleTargetInputGraph | None = None
         self.model_runner = model_runner
         self.update_stream = self.model_runner.update_stream
         expert_offload.prepare_graph_capture(self, super().needs_capture)
@@ -127,6 +129,11 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
                 metadata = getattr(self.model_runner.model_state, "device_metadata", None)
                 if metadata is not None:
                     metadata.finish()
+
+    def _prepare_fullgraph_inputs(self, desc: BatchExecutionDescriptor) -> None:
+        target_inputs = self.leagle_target_inputs
+        if target_inputs is not None and target_inputs.supports(desc):
+            target_inputs.prepare(desc)
 
     def run_fullgraph(self, desc: BatchExecutionDescriptor) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         """Override run_fullgraph to update full graph params in run_fullgraph."""
@@ -199,6 +206,9 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
     ) -> None:
         """Capture CUDA graphs for model forward pass."""
         metadata = getattr(model_state, "device_metadata", None)
+        target_inputs = self.leagle_target_inputs
+        if target_inputs is not None:
+            target_inputs.prepare_dummy()
         model = ModelWithContext(model, device_metadata=metadata)
         # vLLM main supplies a handler for layout-aware PP capture.
         capture_kwargs: dict[str, Any] = {"pp_handler": pp_handler}
@@ -223,6 +233,8 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
                 if pcp_manager is not None and self._draft_prefill_reuses_pcp_inputs():
                     assert self.capture_stream is not None
                     torch.npu.current_stream().wait_stream(self.capture_stream)
+                if target_inputs is not None and any(target_inputs.supports(desc) for desc in self.graphs):
+                    logger.info_once("LEAGLE target input preparation captured in the FIA FULL target graph.")
         finally:
             # Input preparation can fail before ModelWithContext.forward runs.
             if metadata is not None:

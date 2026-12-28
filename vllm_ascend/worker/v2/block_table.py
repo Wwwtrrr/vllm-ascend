@@ -104,6 +104,8 @@ class AscendBlockTables(BlockTables):
         positions: torch.Tensor,
         num_tokens_padded: int,
         out: torch.Tensor | None = None,
+        *,
+        actual_num_reqs: torch.Tensor | None = None,
     ) -> torch.Tensor:
         num_reqs = idx_mapping.shape[0]
         num_groups = self.num_kv_cache_groups
@@ -131,5 +133,7 @@ class AscendBlockTables(BlockTables):
             slot_mapping_enabled=slot_mapping_enabled,
             HAS_SLOT_MAPPING_ENABLED=True,
             dcp_sharded=self.dcp_sharded,
+            actual_num_reqs_ptr=actual_num_reqs,
+            HAS_ACTUAL_NUM_REQS=actual_num_reqs is not None,
         )
         return view

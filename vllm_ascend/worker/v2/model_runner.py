@@ -41,11 +41,11 @@ from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import async_tensor_h2d as async_copy_to_gpu
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
+from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheSpec
 from vllm.v1.worker.dp_utils import skip_dp_coordination
 from vllm.v1.worker.gpu import model_runner as vllm_model_runner
 from vllm.v1.worker.gpu.attn_utils import get_shared_kv_cache_layers
-from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor, ModelCudaGraphManager
 from vllm.v1.worker.gpu.eplb_utils import step_eplb_after
 from vllm.v1.worker.gpu.input_batch import (
     InputBatch,
@@ -80,6 +80,7 @@ from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state, tar
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.attention.mxfp_v_scale import MXFPScalePages
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     bind_dspark_context_receiver,
@@ -153,6 +154,7 @@ from vllm_ascend.worker.v2.model_states import get_runner_model_state_cls
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 from vllm_ascend.worker.v2.pp_transport import resolve_spec_pp_support
 from vllm_ascend.worker.v2.spec_decode import can_reuse_speculator, init_speculator
+from vllm_ascend.worker.v2.spec_decode.leagle_target_inputs import LEagleTargetInputGraph
 from vllm_ascend.worker.v2.utils import (
     AscendV2KVBlockZeroer,
     MXFPVScaleBlockZeroer,
@@ -603,6 +605,8 @@ class NPUModelRunner(GPUModelRunner):
                 if isinstance(self.speculator, DraftModelSpeculator):
                     self.pcp_manager.set_speculator(self.speculator)
                 self.model_state.pcp_manager = self.pcp_manager
+        if self.ascend_config.leagle_target_input_full_graph:
+            self._init_leagle_target_input_graph()
         bind_dspark_context_receiver(
             self.vllm_config,
             sparse_offload_enabled=sparse_cfg.enabled,
@@ -797,6 +801,62 @@ class NPUModelRunner(GPUModelRunner):
         finally:
             self.model_state.c2_calibration = None
         manager.set_initial_cost_curves([sample for sample in timings if calibration.fits(sample.num_reqs)])
+
+    def _init_leagle_target_input_graph(self) -> None:
+        option = "additional_config.leagle_target_input_full_graph"
+        if not hasattr(ModelCudaGraphManager, "_prepare_fullgraph_inputs"):
+            raise ValueError(f"{option} requires the matching vLLM target graph hook.")
+        manager = self.cudagraph_manager
+        if (
+            self.model_config.enforce_eager
+            or not isinstance(manager, ModelAclGraphManager)
+            or not manager.cudagraph_mode.has_full_cudagraphs()
+        ):
+            raise ValueError(f"{option} requires FULL target graph capture.")
+        if self.input_buffers.use_upstream_inputs or self.extensible_kv_cache is not None:
+            raise ValueError(f"{option} requires fixed KV storage and Ascend input buffers.")
+        if (
+            self.vllm_config.scheduler_config.async_scheduling
+            or self.adaptive_verification is not None
+            or self.use_pp
+            or self.pcp_manager is not None
+            or self.dcp_size != 1
+            or self.vllm_config.kv_transfer_config is not None
+            or self.ascend_config.sparse_kv_offload_config.enabled
+        ):
+            raise ValueError(
+                f"{option} requires synchronous scheduling without adaptive verification, "
+                "PP, CP or KV transfer/offload."
+            )
+        if (
+            self.model_config.hf_text_config.model_type != "qwen3"
+            or self.block_tables.num_kv_cache_groups != 1
+            or not all(
+                group.backend is AscendAttentionBackend
+                and type(group.kv_cache_spec) is FullAttentionSpec
+                and group.kv_cache_spec.sliding_window is None
+                and group.kv_cache_spec.dtype in (torch.bfloat16, torch.float16)
+                for groups in self.attn_groups
+                for group in groups
+            )
+        ):
+            raise ValueError(f"{option} requires a dense Qwen3 target with a single BF16/FP16 FIA KV cache group.")
+        if any(group.kernel_block_size is not None for groups in self.attn_groups for group in groups):
+            raise ValueError(f"{option} requires the FIA kernel block size for the KV cache. Set block_size=128.")
+        # Native Qwen3 reads its own RoPE cache. Compatibility-device RoPE and
+        # embedding overlays can consume inputs before the graph is replayed.
+        can_defer_inputs = (
+            self.model_config.architecture == "Qwen3ForCausalLM"
+            and not self.uses_inputs_embeds
+            and not self.speculative_config.parallel_drafting
+            and self.model_state.num_new_sampled_tokens_per_step == 1
+            and not get_current_hardware_profile().supports(HardwareCapability.COMPATIBILITY_OP_IMPLEMENTATIONS)
+        )
+        manager.leagle_target_inputs = LEagleTargetInputGraph(
+            self.block_tables,
+            self.input_buffers,
+            self.req_states if can_defer_inputs else None,
+        )
 
     @torch.inference_mode()
     def capture_model(self, *, profile_only: bool = False) -> int:
@@ -1125,7 +1185,18 @@ class NPUModelRunner(GPUModelRunner):
 
         num_scheduled_tokens_np = batch_req_state.num_scheduled_tokens
         idx_mapping_np = batch_req_state.idx_mapping_np
-        idx_mapping = async_copy_to_gpu(idx_mapping_np, device=self.device)
+        target_input_graph = getattr(self.cudagraph_manager, "leagle_target_inputs", None)
+        if target_input_graph is not None and (
+            not target_input_graph.supports(batch_desc) or batch_desc not in self.cudagraph_manager.graphs
+        ):
+            target_input_graph = None
+        token_input_graph = (
+            target_input_graph if target_input_graph is not None and target_input_graph.prepares_tokens else None
+        )
+        if target_input_graph is not None:
+            idx_mapping = target_input_graph.stage(idx_mapping_np, batch_req_state.prefill_len_np)
+        else:
+            idx_mapping = async_copy_to_gpu(idx_mapping_np, device=self.device)
         num_reqs = len(req_ids)
 
         # The batch state already assembled the per-request draft counts in
@@ -1148,9 +1219,6 @@ class NPUModelRunner(GPUModelRunner):
             total_num_draft_tokens = 0
             total_num_logits = num_reqs
             cu_num_logits_np: npt.NDArray[np.int32] = np.arange(num_reqs + 1, dtype=np.int32)
-            cu_num_logits = torch.arange(num_reqs + 1, device=self.device, dtype=torch.int32)
-            expanded_idx_mapping = idx_mapping
-            expanded_local_pos = torch.zeros(num_reqs, dtype=torch.int32, device=self.device)
         else:
             num_bonus_tokens = self.model_state.num_new_sampled_tokens_per_step
             total_num_draft_tokens = int(num_draft_tokens_per_req.sum())
@@ -1159,7 +1227,13 @@ class NPUModelRunner(GPUModelRunner):
             cu_num_logits_np = np.empty(num_reqs + 1, dtype=np.int32)
             cu_num_logits_np[0] = 0
             np.cumsum(num_logits, out=cu_num_logits_np[1:])
+
+        if token_input_graph is not None:
+            cu_num_logits = token_input_graph.stage_logits_offsets(cu_num_logits_np)
+        elif num_draft_tokens_per_req is not None:
             cu_num_logits = async_copy_to_gpu(cu_num_logits_np, device=self.device)
+        else:
+            cu_num_logits = torch.arange(num_reqs + 1, device=self.device, dtype=torch.int32)
 
         adaptive_verification_manager = self.adaptive_verification
         adaptive_verification_active = (
@@ -1236,10 +1310,20 @@ class NPUModelRunner(GPUModelRunner):
             query_start_loc = self.input_buffers.query_start_loc
             async_copy_to_gpu(query_start_loc_np, out=query_start_loc)
 
-        if num_draft_tokens_per_req is not None:
+        if token_input_graph is not None:
+            if num_draft_tokens_per_req is not None:
+                expanded_idx_mapping = token_input_graph.expanded_idx_mapping[:total_num_logits]
+                expanded_local_pos = token_input_graph.expanded_local_pos[:total_num_logits]
+            else:
+                expanded_idx_mapping = idx_mapping
+                expanded_local_pos = token_input_graph.no_draft_local_pos[:num_reqs]
+        elif num_draft_tokens_per_req is not None:
             expanded_idx_mapping, expanded_local_pos = expand_idx_mapping(
                 idx_mapping, total_num_logits, cu_num_logits, self.decode_query_len
             )
+        else:
+            expanded_idx_mapping = idx_mapping
+            expanded_local_pos = torch.zeros(num_reqs, dtype=torch.int32, device=self.device)
 
         query_start_loc_np = query_start_loc_np[: num_reqs_padded + 1]
         query_start_loc = query_start_loc[: num_reqs_padded + 1]
@@ -1249,7 +1333,7 @@ class NPUModelRunner(GPUModelRunner):
         # its input still comes from all_token_ids rather than sampled tokens.
         # Keep input preparation tied to the actual prefill progress so the
         # prompt tail and MTP lookahead are populated even on a decode graph.
-        if np.any(batch_req_state.num_computed_prefill_tokens_np < batch_req_state.prefill_len_np):
+        if batch_req_state.has_prefill:
             prepare_prefill_inputs(
                 self.input_buffers.input_ids,
                 self.req_states.next_prefill_tokens,
@@ -1260,14 +1344,14 @@ class NPUModelRunner(GPUModelRunner):
                 self.req_states.num_computed_tokens.gpu,
             )
 
-        # Prepare positions and seq_lens.
-        prepare_pos_seq_lens(
-            idx_mapping,
-            query_start_loc,
-            self.req_states.num_computed_tokens.gpu,
-            self.input_buffers.positions,
-            self.input_buffers.seq_lens,
-        )
+        if token_input_graph is None:
+            prepare_pos_seq_lens(
+                idx_mapping,
+                query_start_loc,
+                self.req_states.num_computed_tokens.gpu,
+                self.input_buffers.positions,
+                self.input_buffers.seq_lens,
+            )
         seq_lens = self.input_buffers.seq_lens[:num_reqs_padded]
         if adaptive_verification_active and self.use_fia:
             self.input_buffers.seq_lens_np[:num_reqs] = seq_lens[:num_reqs].cpu().numpy()
@@ -1279,20 +1363,21 @@ class NPUModelRunner(GPUModelRunner):
         # Main computes DCP lengths in the inherited execute_model after PCP
         # partitioning (vLLM #55212).
 
-        # Some input token ids are directly read from the last sampled tokens
-        # and draft tokens. Also, get the logits indices to sample tokens from.
-        logits_indices = combine_sampled_and_draft_tokens(
-            self.input_buffers.input_ids,
-            idx_mapping,
-            self.req_states.last_sampled_tokens,
-            query_start_loc,
-            seq_lens,
-            self.req_states.prefill_len.gpu,
-            self.req_states.draft_tokens,
-            cu_num_logits,
-            total_num_logits,
-            self.model_state.num_new_sampled_tokens_per_step,
-        )
+        if token_input_graph is not None:
+            logits_indices = token_input_graph.logits_indices[:total_num_logits]
+        else:
+            logits_indices = combine_sampled_and_draft_tokens(
+                self.input_buffers.input_ids,
+                idx_mapping,
+                self.req_states.last_sampled_tokens,
+                query_start_loc,
+                seq_lens,
+                self.req_states.prefill_len.gpu,
+                self.req_states.draft_tokens,
+                cu_num_logits,
+                total_num_logits,
+                self.model_state.num_new_sampled_tokens_per_step,
+            )
 
         # CPU upper bound on seq_lens (num_computed_tokens + num_scheduled_tokens).
         # Added by vLLM PR #40654 to avoid GPU->CPU sync for seq_lens.
@@ -1352,6 +1437,7 @@ class NPUModelRunner(GPUModelRunner):
             # extra attributes for ascend npus.
             seq_lens_np=self.input_buffers.seq_lens_np,
             attn_state=attn_state,
+            leagle_target_inputs_in_graph=target_input_graph is not None,
             **mamba_prefill_checkpoint_fields(scheduler_output, req_ids),
         )
         # vLLM main (#57980) dropped the module-level maybe_partition_pcp_batch
@@ -1359,8 +1445,9 @@ class NPUModelRunner(GPUModelRunner):
         if self.pcp_manager is not None:
             input_batch = self.pcp_manager.partition_batch(input_batch, batch_desc)
 
-        # For mla/sfa, update cos/sin. Here is for execute_model.
-        update_cos_sin(input_batch.positions)
+        # Native Qwen3 uses its module-local RoPE cache during forward.
+        if token_input_graph is None:
+            update_cos_sin(input_batch.positions)
 
         return input_batch
 
@@ -1376,6 +1463,24 @@ class NPUModelRunner(GPUModelRunner):
         if self.input_buffers.use_upstream_inputs:
             return super().prepare_inputs(scheduler_output, batch_req_state, batch_desc, num_active_loras)
         return self._prepare_inputs_impl(scheduler_output, batch_req_state, batch_desc)
+
+    def prepare_attn(self, input_batch: InputBatch) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
+        if not isinstance(input_batch, AscendInputBatch) or not input_batch.leagle_target_inputs_in_graph:
+            return super().prepare_attn(input_batch)
+        # FIA binds these addresses now. The captured prefix fills them before attention.
+        num_reqs = input_batch.num_reqs_after_padding
+        self.block_tables._num_dirty_rows = max(self.block_tables._num_dirty_rows, input_batch.num_reqs)
+        block_tables = tuple(table[:num_reqs] for table in self.block_tables.input_block_tables)
+        slot_mappings = self.block_tables.slot_mappings[:, : input_batch.num_tokens_after_padding]
+        return block_tables, slot_mappings
+
+    def prepare_dummy_attn(
+        self, input_batch: InputBatch, valid_state_slots: bool = False
+    ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
+        target_input_graph = getattr(getattr(self, "cudagraph_manager", None), "leagle_target_inputs", None)
+        if target_input_graph is not None:
+            target_input_graph.prepare_dummy()
+        return super().prepare_dummy_attn(input_batch, valid_state_slots=valid_state_slots)
 
     def _lmhead_tp_max_num_logits(self) -> int:
         """Logits row capacity every rank agrees on (config-derived:
