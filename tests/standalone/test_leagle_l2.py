@@ -184,10 +184,10 @@ def test_l2_selects_the_live_scoring_weight(policy, rank, steps, rerank, quantiz
         assert selected is None
     elif quantized:
         assert selected.weight is head.weight_int8
-        assert selected.layout == "FRACTAL_NZ"
+        assert selected.format_id == policy._NZ
     else:
         assert selected.weight is state.model.candidate_head.up_proj.weight
-        assert selected.layout == "ND"
+        assert selected.format_id == policy._ND
 
 
 @pytest.mark.parametrize("quantized", [True, False])
@@ -203,18 +203,58 @@ def test_r320_budget_reserves_both_head_weights(policy, quantized):
     assert rollout.fixed_bytes == decoder_bytes + candidate.down_proj.weight.nbytes + up_bytes
 
 
-def test_r320_bf16_nd_head_reaches_kernel_availability_check(policy, monkeypatch, tmp_path, caplog):
-    state, _ = _draft_state(policy, 320, 7, quantized=False)
-    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(get_npu_format=lambda _: "ND"))
+@pytest.mark.parametrize(
+    ("quantized", "head_layout", "dense_layout", "eligible"),
+    [
+        (False, 2, 2, True),
+        (True, 29, 2, True),
+        (False, "ND", "ND", True),
+        (True, "FRACTAL_NZ", "ND", True),
+        (False, 29, 2, False),
+        (True, 29, 0, False),
+    ],
+)
+def test_r320_layout_reaches_kernel_load(
+    policy, monkeypatch, tmp_path, caplog, quantized, head_layout, dense_layout, eligible
+):
+    state, _ = _draft_state(policy, 320, 7, quantized=quantized)
+    head_weight = policy._eligible_head(state).weight
+    ops = SimpleNamespace(get_npu_format=lambda w: head_layout if w is head_weight else dense_layout)
+    monkeypatch.setitem(sys.modules, "torch_npu", ops)
     npu = SimpleNamespace(
         current_device=lambda: 0,
         get_device_name=lambda _: "Ascend910B3",
         get_device_properties=lambda _: SimpleNamespace(cube_core_num=20, L2_cache_size=96 * policy._MIB),
     )
     monkeypatch.setattr(torch, "npu", npu, raising=False)
-    monkeypatch.setattr(policy, "_LIBRARY", tmp_path / "libleagle_l2.so")
+    library = tmp_path / "libleagle_l2.so"
+    library.touch()
+    monkeypatch.setattr(policy, "_LIBRARY", library)
+
+    def unavailable_library(path):
+        raise OSError("mock L2 load failure")
+
+    monkeypatch.setattr(policy.ctypes, "CDLL", unavailable_library)
     assert policy.maybe_enable_l2(state) is state
-    assert "LEAGLE L2 kernel unavailable" in caplog.text
+    assert ("mock L2 load failure" in caplog.text) == eligible
+
+
+@pytest.mark.parametrize(("layout", "eligible"), [(0, True), (2, True), (29, False)])
+def test_mode_streams_only_dense_activations(policy, monkeypatch, layout, eligible):
+    x = torch.ones(1, 4, dtype=torch.bfloat16)
+    w = torch.zeros(2, 4, dtype=torch.bfloat16)
+    streamed = torch.ones(1, 2, dtype=torch.bfloat16)
+
+    def run_activation(activation, bypass):
+        assert activation is x and bypass
+        return streamed
+
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(current_device=lambda: x.device.index), raising=False)
+    ops = SimpleNamespace(get_npu_format=lambda _: layout)
+    projection = SimpleNamespace(original=w, packed=w, run=run_activation)
+    with policy._DraftLinears({"out": projection}, None, 1, ops):
+        output = F.linear(x, w)
+    assert torch.equal(output, streamed if eligible else torch.zeros_like(streamed))
 
 
 def test_mode_leaves_unrelated_and_biased_projections_alone(policy):

@@ -38,7 +38,10 @@ _SHAPES = {
 }
 # CANN 9.2.0, dav-2201: output columns per worker, K fragment width.
 _ORDERED = {"gate": (1024, 256), "down": (128, 512)}
+_NCHW = 0
+_ND = 2
 _NZ = 29
+_NAMED_FORMATS = {"NCHW": _NCHW, "ND": _ND, "FRACTAL_NZ": _NZ}
 
 
 class _DeviceProfile(NamedTuple):
@@ -49,8 +52,13 @@ class _DeviceProfile(NamedTuple):
 
 class _HeadProfile(NamedTuple):
     weight: torch.Tensor
-    layout: str
+    format_id: int
     cache_bytes: int
+
+
+def _format_id(ops, tensor: torch.Tensor) -> int | None:
+    layout = ops.get_npu_format(tensor)
+    return _NAMED_FORMATS.get(layout) if isinstance(layout, str) else int(layout)
 
 
 def _device_profile(name: str, properties) -> _DeviceProfile | None:
@@ -136,13 +144,13 @@ def _eligible_head(state):
         weight = quantized_head.weight_int8
         if weight.shape != expected_shape or weight.dtype != torch.int8:
             return None
-        layout = "FRACTAL_NZ"
+        format_id = _NZ
         cache_bytes = quantized_head.weight_scale.nbytes
     else:
         if bf16_up is None or bf16_up.shape != expected_shape[::-1] or bf16_up.dtype != torch.bfloat16:
             return None
         weight = bf16_up
-        layout = "ND"
+        format_id = _ND
         cache_bytes = 0
 
     if weight.device.type != "npu":
@@ -162,7 +170,7 @@ def _eligible_head(state):
         and w.storage_offset() == 0
         for name, w in weights.items()
     ):
-        return _HeadProfile(weight, layout, cache_bytes)
+        return _HeadProfile(weight, format_id, cache_bytes)
     return None
 
 
@@ -247,7 +255,7 @@ class _DraftLinears(TorchFunctionMode):
                 and x.numel() == self.batch * w.shape[1]
                 and x.storage_offset() % 16 == 0
                 # SDPA can keep a dense NCHW descriptor after the one-token reshape.
-                and str(self.ops.get_npu_format(x)) in ("ND", "NCHW")
+                and _format_id(self.ops, x) in (_ND, _NCHW)
             ):
                 return proj.run(x, stream)
         return func(*args, **kwargs)
@@ -290,7 +298,7 @@ def maybe_enable_l2(execution):
 
     model = execution.model
     device = head.weight.device
-    if torch.npu.current_device() != device.index or str(torch_npu.get_npu_format(head.weight)) != head.layout:
+    if torch.npu.current_device() != device.index or _format_id(torch_npu, head.weight) != head.format_id:
         _LOG.info("LEAGLE L2 uses native projections when the active device or scoring head layout differs")
         return execution
     device_name = torch.npu.get_device_name(device)
@@ -302,7 +310,7 @@ def maybe_enable_l2(execution):
         _LOG.warning("LEAGLE L2 kernel unavailable. Build csrc/leagle_l2/build.sh or disable VLLM_ASCEND_LEAGLE_L2.")
         return execution
     weights = _weights(model.layers[0], model)
-    if any(str(torch_npu.get_npu_format(w)) != "ND" for w in weights.values()):
+    if any(_format_id(torch_npu, w) != _ND for w in weights.values()):
         return execution
     try:
         launch = ctypes.CDLL(str(_LIBRARY)).launch_leagle_l2
@@ -317,9 +325,9 @@ def maybe_enable_l2(execution):
     # The private generator leaves serving's RNG state untouched.
     gen = torch.Generator(device="cpu").manual_seed(17)
     for key, proj in projections.items():
-        if profile.pack_cached_weights and str(torch_npu.get_npu_format(proj.packed)) != "FRACTAL_NZ":
+        if profile.pack_cached_weights and _format_id(torch_npu, proj.packed) != _NZ:
             return execution
-        if proj.bypass is not None and str(torch_npu.get_npu_format(proj.bypass)) != "FRACTAL_NZ":
+        if proj.bypass is not None and _format_id(torch_npu, proj.bypass) != _NZ:
             proj.bypass = None
             proj.indices.clear()
         if proj.bypass is None and (key in _ATTENTION_PROJECTIONS or (profile.pack_cached_weights and key in _ORDERED)):

@@ -16,6 +16,78 @@ from vllm_ascend.patch.worker import patch_model_runner
 from vllm_ascend.utils import vllm_version_is
 
 
+@pytest.mark.parametrize("layout", ["native-full", "bridged-full", "native-sliding"])
+def test_leagle_target_graph_validates_cache_policy_and_layout(layout):
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
+
+    from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
+    from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
+    from vllm_ascend.worker.v2 import model_runner
+    from vllm_ascend.worker.v2.input_batch import AscendInputBuffers
+
+    spec_cls = FullAttentionSpec if layout == "bridged-full" else AttentionSpec
+    spec = spec_cls(block_size=128, num_kv_heads=1, head_size=16, dtype=torch.bfloat16)
+    layer_config = (
+        SlidingWindowManager.layer_config(spec, sliding_window=256)
+        if layout == "native-sliding"
+        else FullAttentionManager.layer_config(spec)
+    )
+    cache = KVCacheConfig(2, [], [KVCacheGroup.from_layers({"target": layer_config})])
+    device = torch.device("cpu")
+    source = torch.zeros((2, 2), dtype=torch.int32, device=device)
+    tables = SimpleNamespace(
+        max_num_reqs=2,
+        device=device,
+        block_tables=[SimpleNamespace(gpu=source)],
+        input_block_tables=[torch.zeros_like(source)],
+        _make_ptr_tensor=lambda rows: torch.tensor([row.data_ptr() for row in rows]),
+    )
+    req_states = object()
+    graph_manager = model_runner.ModelAclGraphManager.__new__(model_runner.ModelAclGraphManager)
+    graph_manager.cudagraph_mode = CUDAGraphMode.FULL
+    runner = SimpleNamespace(
+        cudagraph_manager=graph_manager,
+        model_config=SimpleNamespace(
+            enforce_eager=False,
+            architecture="Qwen3ForCausalLM",
+            hf_text_config=SimpleNamespace(model_type="qwen3"),
+        ),
+        input_buffers=AscendInputBuffers(2, 16, device),
+        vllm_config=SimpleNamespace(
+            scheduler_config=SimpleNamespace(async_scheduling=False),
+            kv_transfer_config=None,
+        ),
+        ascend_config=SimpleNamespace(sparse_kv_offload_config=SimpleNamespace(enabled=False)),
+        speculative_config=SimpleNamespace(speculator_config=SimpleNamespace(parallel_drafting=False)),
+        model_state=SimpleNamespace(num_new_sampled_tokens_per_step=1),
+        req_states=req_states,
+        extensible_kv_cache=None,
+        adaptive_verification=None,
+        use_pp=False,
+        pcp_manager=None,
+        dcp_size=1,
+        kv_cache_config=cache,
+        block_tables=tables,
+        attn_groups=[[SimpleNamespace(backend=AscendAttentionBackend, kernel_block_size=None)]],
+        uses_inputs_embeds=False,
+    )
+    init_graph = model_runner.NPUModelRunner._init_leagle_target_input_graph
+    if layout == "native-sliding":
+        with pytest.raises(ValueError, match="dense Qwen3"):
+            init_graph(runner)
+        return
+
+    hardware = SimpleNamespace(supports=lambda _: False)
+    with patch.object(model_runner, "get_current_hardware_profile", return_value=hardware):
+        init_graph(runner)
+    preparation = graph_manager.leagle_target_inputs
+    assert preparation.req_states is req_states
+    assert preparation.expanded_idx_mapping.dtype == preparation.idx_mapping.dtype == torch.int64
+    assert preparation.expanded_local_pos.dtype == torch.int32
+    assert preparation.output is tables.input_block_tables[0]
+
+
 @pytest.mark.parametrize("mode", ["no-draft", "decode", "context-only", "skip-verify"])
 def test_initialize_kv_cache_preserves_target_mapping(mode):
     from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase

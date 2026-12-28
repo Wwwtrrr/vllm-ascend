@@ -41,7 +41,8 @@ from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import async_tensor_h2d as async_copy_to_gpu
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheSpec
 from vllm.v1.worker.dp_utils import skip_dp_coordination
 from vllm.v1.worker.gpu import model_runner as vllm_model_runner
 from vllm.v1.worker.gpu.attn_utils import get_shared_kv_cache_layers
@@ -829,15 +830,18 @@ class NPUModelRunner(GPUModelRunner):
                 f"{option} requires synchronous scheduling without adaptive verification, "
                 "PP, CP or KV transfer/offload."
             )
+        cache_groups = self.kv_cache_config.kv_cache_groups
         layer_specs = _get_layer_kv_cache_specs(self.kv_cache_config)
         if (
             self.model_config.hf_text_config.model_type != "qwen3"
-            or self.block_tables.num_kv_cache_groups != 1
+            or len(cache_groups) != 1
+            # Upstream separates the allocation policy from the tensor layout.
+            or cache_groups[0].manager_cls is not FullAttentionManager
             or any(group.backend is not AscendAttentionBackend for groups in self.attn_groups for group in groups)
             or not layer_specs
             or any(
-                type(spec) is not FullAttentionSpec
-                or spec.sliding_window is not None
+                type(spec) not in (AttentionSpec, FullAttentionSpec)
+                or getattr(spec, "sliding_window", None) is not None
                 or spec.dtype not in (torch.bfloat16, torch.float16)
                 for spec in layer_specs.values()
             )
@@ -850,7 +854,7 @@ class NPUModelRunner(GPUModelRunner):
         can_defer_inputs = (
             self.model_config.architecture == "Qwen3ForCausalLM"
             and not self.uses_inputs_embeds
-            and not self.speculative_config.parallel_drafting
+            and not self.speculative_config.speculator_config.parallel_drafting
             and self.model_state.num_new_sampled_tokens_per_step == 1
             and not get_current_hardware_profile().supports(HardwareCapability.COMPATIBILITY_OP_IMPLEMENTATIONS)
         )

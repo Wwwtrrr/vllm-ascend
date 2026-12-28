@@ -21,6 +21,7 @@ vLLM Ascend follows upstream vLLM's **speculator-verifier** architecture for spe
 | [`suffix`](#suffix-decoding) | Matches from request history and completed responses |
 | [`eagle`](#eagle) | A matching EAGLE checkpoint |
 | [`eagle3`](#eagle-3) | A matching EAGLE-3 checkpoint |
+| [`leagle`](leagle.md) | A matching LEAGLE checkpoint with Model Runner V2 |
 | [`mtp`](#mtp) | Multi-Token Prediction weights built into the target or supplied by a matching assistant checkpoint |
 | [`dflash`](#dflash) | A DFlash, [DFlash2](#dflash2), [LiLiCorr](#lilicorr), [DSpine](#dspine), or [XPress](#xpress) checkpoint |
 | [`dspark`](#dspark) | A matching DSpark checkpoint |

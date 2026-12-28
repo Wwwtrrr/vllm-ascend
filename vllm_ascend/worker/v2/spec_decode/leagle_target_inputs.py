@@ -124,8 +124,8 @@ class LEagleTargetInputGraph:
         if req_states is not None:
             self.cu_num_logits = torch.empty(max_reqs + 1, dtype=torch.int32, device=block_tables.device)
             self.logits_indices = torch.empty_like(input_buffers.positions)
-            self.expanded_idx_mapping = torch.empty_like(self.logits_indices)
-            self.expanded_local_pos = torch.empty_like(self.logits_indices)
+            self.expanded_idx_mapping = self.idx_mapping.new_empty(self.logits_indices.shape)
+            self.expanded_local_pos = self.cu_num_logits.new_empty(self.logits_indices.shape)
             self.no_draft_local_pos = torch.zeros(max_reqs, dtype=torch.int32, device=block_tables.device)
 
         self.source = block_tables.block_tables[0].gpu

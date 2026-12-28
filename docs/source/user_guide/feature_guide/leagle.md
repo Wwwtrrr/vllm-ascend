@@ -138,10 +138,16 @@ quality. Quantization can change draft token choices. Compare real-checkpoint
 acceptance, output quality and TPOT against BF16. Native hardware tests are
 provided, but cannot be replaced by CPU emulation tests.
 
-This implementation requires Model Runner V2, a Qwen3 target and PP=DCP=PCP=1.
-It supports eager execution and FULL target/draft ACL graphs. Use
+This implementation requires Model Runner V2 and PP=DCP=PCP=1.
+For Qwen3 targets, it supports eager execution and FULL target/draft ACL graphs. Use
 `--enforce-eager` without the compilation option above for eager execution.
 `FULL_DECODE_ONLY` captures target verification while leaving prefill eager.
+
+For Qwen3.6-35B-A3B with a matching LEAGLE checkpoint, enable
+`language_model_only=True` in `LLM` or pass `--language-model-only` when serving.
+The hybrid target supports eager execution and `FULL_DECODE_ONLY` for LEAGLE.
+Use the standard target graph path for this model.
+
 It supports greedy draft proposals with the framework's
 normal target verification. Prefix caching, remote KV transfer, target LoRA,
 watermarking, quantized drafts, parallel drafting and adaptive verification are

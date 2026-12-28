@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+from importlib.util import find_spec
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -18,6 +19,8 @@ from transformers import Qwen3Config, Qwen3ForCausalLM
 pytest.importorskip("torch_npu")
 if not torch.npu.is_available():
     pytest.skip("LEAGLE FULL requires an NPU", allow_module_level=True)
+if find_spec("vllm.model_executor.models.qwen3_leagle") is None:
+    pytest.skip("Requires the paired LEAGLE vLLM branch", allow_module_level=True)
 
 from vllm.model_executor.models.qwen3_leagle import LEagleDraftModel
 from vllm.v1.worker.gpu.spec_decode.leagle.context import LEagleContext

@@ -34,7 +34,7 @@ def test_l2_projection_matches_dense_on_replay(name):
         optional = not profile.pack_cached_weights and name in leagle_l2._ORDERED
         if optional and projection.bypass is None:
             pytest.skip("MLP bypass needs more Cube cores than available")
-        assert str(torch_npu.get_npu_format(projection.bypass)) == "FRACTAL_NZ"
+        assert leagle_l2._format_id(torch_npu, projection.bypass) == leagle_l2._NZ
         inputs = [torch.randn(batch, 1, k, dtype=w.dtype, generator=generator).npu() for batch in leagle_l2._ROWS]
         if optional and any(not torch.equal(projection.run(x, True), torch.nn.functional.linear(x, w)) for x in inputs):
             pytest.skip("Native MLP reduction order differs on this A2 runtime")
