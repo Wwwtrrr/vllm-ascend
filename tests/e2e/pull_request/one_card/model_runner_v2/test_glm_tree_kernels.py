@@ -72,7 +72,8 @@ def test_dsa_tree_path_isolation():
     qli_config = QLIMetadataConfig(32, 128, 1)
     buffers = QLIMetadataBuffers(qli_config, 2 * WIDTH)
     op = DeviceOperator.get_indexer_metadata_op()
-    first_page = 81
+    pages_per_request = 16384 // PAGE
+    first_page = 1 + 2 * pages_per_request
     pages = first_page + 4 * WIDTH
     # Deliberately discontiguous pages. Branches are siblings except for
     # the last node which descends from node 2, skipping nodes 1 and 3..14.
@@ -101,7 +102,7 @@ def test_dsa_tree_path_isolation():
     graph = torch.npu.NPUGraph()
     plan = None
     with torch.npu.stream(stream):
-        for trial, prefixes in enumerate(((127, 2047), (2048, 3070), (4095, 121))):
+        for trial, prefixes in enumerate(((127, 2047), (2048, 3070), (4095, 121), (8191, 16384 - WIDTH))):
             seq = torch.tensor(prefixes, device=device, dtype=torch.int32) + WIDTH
             expected = make_index_plan(rows.cpu(), visibility, seq.cpu(), table, first_page)
             plan = fill_index_plan(rows, visibility.to(device), seq, table.to(device), first_page, plan)

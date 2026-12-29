@@ -39,37 +39,53 @@ class TestTreeDSA(unittest.TestCase):
         # Every request has disjoint non-monotonic scheduler pages. The
         # reference walks parents, without using Top-K or a second layout.
         generator = torch.Generator().manual_seed(123)
-        for batch in (1, 2, 4, 8):
-            for start in (0, 1, 112, 113, 126, 127, 128, 2039, 2048, 8179, 16368):
-                with self.subTest(batch=batch, start=start):
-                    widths = (WIDTH,) * batch
-                    rows = index_rows(widths, (False,) * batch, 0, self.device)
-                    visibility = torch.zeros((batch, WIDTH - 1, WIDTH - 1), dtype=torch.bool)
-                    paths = []
-                    for r in range(batch):
-                        path = [[0]]
-                        for i in range(1, WIDTH):
-                            parent = int(torch.randint(i, (), generator=generator))
-                            path.append([*path[parent], i])
-                            visibility[r, i - 1, [j - 1 for j in path[-1][1:]]] = True
-                        paths.extend(path)
-                    table = (1 + torch.randperm(batch * 128, generator=generator)).view(batch, 128).int()
-                    first = int(table.max()) + 1
-                    plan = make_index_plan(rows, visibility, torch.tensor([start + WIDTH] * batch), table, first)
-                    for row, path in enumerate(paths):
-                        r = row // WIDTH
-                        tail = start // PAGE
-                        self.assertEqual(plan.lengths[row], start + len(path))
-                        self.assertEqual(plan.path[row, : len(path)].tolist(), path)
-                        self.assertEqual(plan.block_table[row, :tail].tolist(), table[r, :tail].tolist())
-                        self.assertEqual(plan.block_table[row, tail], first + row * 2)
-                        if start % PAGE + len(path) > PAGE:
-                            self.assertEqual(plan.block_table[row, tail + 1], first + row * 2 + 1)
-                        physical = table[r].tolist()
-                        positions = [*range(tail * PAGE, start), *(start + j for j in path)]
-                        expected = [physical[p // PAGE] * PAGE + p % PAGE for p in positions]
-                        self.assertEqual(plan.sources[row, : len(expected)].tolist(), expected)
-                        self.assertTrue((plan.sources[row, len(expected) :] == -1).all())
+        cases = [
+            ((WIDTH,) * batch, (start,) * batch)
+            for batch in (1, 2, 4, 8)
+            for start in (0, 1, 112, 113, 126, 127, 128, 2039, 2048, 8179, 16368)
+        ]
+        cases.extend(
+            [
+                ((2, 7, WIDTH), (1024, 2047, 2048)),
+                ((3, 5, 8, 12, WIDTH), (1023, 4095, 8191, 16367, 16368)),
+                # Exercise page arithmetic beyond the engine's 16K limit.
+                ((3, 7, WIDTH), ((1 << 15) - 1, (1 << 17) - 1, 1 << 20)),
+            ]
+        )
+        for widths, starts in cases:
+            with self.subTest(widths=widths, starts=starts):
+                batch = len(widths)
+                rows = index_rows(widths, (False,) * batch, 0, self.device)
+                visibility = torch.zeros((batch, WIDTH - 1, WIDTH - 1), dtype=torch.bool)
+                paths = []
+                for request, width in enumerate(widths):
+                    request_paths = [[0]]
+                    for node in range(1, width):
+                        parent = int(torch.randint(node, (), generator=generator))
+                        path = [*request_paths[parent], node]
+                        request_paths.append(path)
+                        visibility[request, node - 1, [ancestor - 1 for ancestor in path[1:]]] = True
+                    paths.extend((request, path) for path in request_paths)
+                seq_lens = [start + width for start, width in zip(starts, widths, strict=True)]
+                blocks = (max(seq_lens) + PAGE - 1) // PAGE
+                table = (1 + torch.randperm(batch * blocks, generator=generator)).view(batch, blocks).int()
+                first = batch * blocks + 1
+                plan = make_index_plan(rows, visibility, torch.tensor(seq_lens), table, first)
+                physical_pages = table.tolist()
+                for row, (request, path) in enumerate(paths):
+                    start = starts[request]
+                    tail = start // PAGE
+                    self.assertEqual(plan.lengths[row], start + len(path))
+                    self.assertEqual(plan.path[row, : len(path)].tolist(), path)
+                    self.assertTrue(torch.equal(plan.block_table[row, :tail], table[request, :tail]))
+                    self.assertEqual(plan.block_table[row, tail], first + row * 2)
+                    if start % PAGE + len(path) > PAGE:
+                        self.assertEqual(plan.block_table[row, tail + 1], first + row * 2 + 1)
+                    positions = [*range(tail * PAGE, start), *(start + node for node in path)]
+                    physical = physical_pages[request]
+                    expected = [physical[p // PAGE] * PAGE + p % PAGE for p in positions]
+                    self.assertEqual(plan.sources[row, : len(expected)].tolist(), expected)
+                    self.assertTrue((plan.sources[row, len(expected) :] == -1).all())
 
     def test_prefill_truncation_and_graph_slot_reuse(self):
         # Two siblings, then a large prefill and a branch-less request.

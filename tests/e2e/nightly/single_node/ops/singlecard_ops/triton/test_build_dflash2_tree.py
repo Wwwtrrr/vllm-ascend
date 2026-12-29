@@ -13,13 +13,16 @@ from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.tree_test_utils imp
 from vllm_ascend.ops.triton.spec_decode.tree.mega_tree import build_dflash2_tree_layout
 
 
-@pytest.mark.parametrize(("budget", "candidates"), [(7, 64), (33, 64), (15, 16)])
-def test_dflash2_transition_scores_and_expansion(budget, candidates):
-    batch, depth, rank, vocab = 2, 15, 256, 256
+@pytest.mark.parametrize(
+    ("batch", "budget", "candidates"),
+    [(2, 7, 64), (2, 33, 64), (1, 15, 16), (2, 15, 16), (3, 15, 16), (8, 15, 16)],
+)
+def test_dflash2_transition_scores_and_expansion(batch, budget, candidates):
+    depth, rank, vocab = 15, 256, 256
     rng = torch.Generator().manual_seed(23324)
     ids = torch.stack([torch.randperm(vocab, generator=rng)[:candidates] for _ in range(batch * depth)])
     ids = ids.int().view(batch, depth, candidates)
-    roots = torch.tensor([5, 143], dtype=torch.int32)
+    roots = torch.tensor([5, 143, 11, 197, 148, 0, 255, 72], dtype=torch.int32)[:batch]
     unary = torch.randn(batch, depth, candidates, generator=rng) * 2.0
 
     # Small dyadic factors make the dot products exact before BF16 rounding.

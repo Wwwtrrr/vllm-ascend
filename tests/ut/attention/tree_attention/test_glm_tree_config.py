@@ -57,12 +57,16 @@ def qwen_config():
     return config
 
 
-def test_glm_w16_config():
+@pytest.mark.parametrize("batch_size,max_model_len", [(1, 1024), (3, 2048), (5, 8192), (8, 16384)])
+def test_glm_w16_config(batch_size, max_model_len):
     config = glm_config()
+    config.scheduler_config.max_num_seqs = batch_size
+    config.model_config.max_model_len = max_model_len
     tree = get_tree_spec_config(config)
     assert tree is not None
     tree.validate_runtime(config)
     assert TreeShape.from_config(config).target_verification_width == 16
+    assert tree.indexer_scratch_blocks(batch_size) == 32 * batch_size
     for temperature in (0.0, 0.5, 1.0):
         tree.validate_sampling_params(SamplingParams(temperature=temperature))
     for params in (SamplingParams(top_k=16), SamplingParams(top_p=0.9), SamplingParams(logprobs=1)):
@@ -76,7 +80,11 @@ def test_glm_w16_config():
     "group,key,value",
     [
         ("tree", "candidate_size", 64),
+        ("tree", "budget", 0),
+        ("tree", "budget", 7),
+        ("tree", "budget", 14),
         ("tree", "budget", 16),
+        ("tree", "budget", 31),
         ("tree", "budget", "15"),
         ("tree", "draft_lm_head", ""),
         ("tree", "unknown", 1),
@@ -95,6 +103,7 @@ def test_glm_w16_config():
         ("scheduler_config", "max_num_seqs", 9),
         ("parallel_config", "tensor_parallel_size", 4),
         ("model_config", "max_model_len", 16385),
+        ("model_config", "max_model_len", 1 << 20),
         ("model_config", "architectures", ["Qwen3_5ForConditionalGeneration"]),
         ("speculative_config", "num_speculative_tokens", 7),
     ],
