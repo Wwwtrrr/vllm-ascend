@@ -54,6 +54,26 @@ def test_device_profile_uses_reported_a2_properties(policy, name, cores, cache_m
         assert (profile.cube_cores, profile.l2_bytes // mib, profile.pack_cached_weights) == expected
 
 
+@pytest.mark.parametrize(
+    "arch,name,cores,cache,expected",
+    [
+        ("dav_2201", "other", 22, 160, (22, 160, False)),
+        (2201, "Ascend910_9372", 24, 192, (24, 192, False)),
+        ("dav-2201", "Ascend910_9372", 20, 128, (20, 128, False)),
+        ("dav-2201", "other", 16, 0, None),
+        ("dav-2201", "other", None, 192, None),
+        ("unsupported", "Ascend910_9372", 20, 192, None),
+    ],
+)
+def test_device_profile_checks_arch_before_name(policy, arch, name, cores, cache, expected):
+    props = SimpleNamespace(npu_arch=arch, cube_core_num=cores, L2_cache_size=cache * policy._MIB)
+    profile = policy._device_profile(name, props)
+    if expected is None:
+        assert profile is None
+    else:
+        assert (profile.cube_cores, profile.l2_bytes // policy._MIB, profile.pack_cached_weights) == expected
+
+
 def test_a2_cache_policy_only_streams_validated_projections(policy):
     mib = 1024**2
     a2 = policy._DeviceProfile(24, 128 * mib, False)
@@ -204,6 +224,32 @@ def test_r320_budget_reserves_both_head_weights(policy, quantized):
 
 
 @pytest.mark.parametrize(
+    "batch,capacity,expected",
+    [(1, 256, (None, True)), (4, 512, ("gate", False)), (4, 2048, ("down", True)), (8, 2048, ("gate", True))],
+)
+def test_packed_scoring_weight_accounted_once(policy, batch, capacity, expected):
+    profile = policy._DeviceProfile(20, 192 * policy._MIB, True)
+    state, _ = _draft_state(policy, 320, 7, quantized=False)
+    head = policy._eligible_head(state)
+    weights = policy._weights(state.model.layers[0], state.model)
+    weights["head"] = head.weight
+    projections = {name: SimpleNamespace(packed=w, bypass=w) for name, w in weights.items()}
+    runner = policy._CaptureExecution(state, projections, None, profile, head)
+    runner.kv_bytes_per_token = 2 * 8 * 128 * 2
+    assert runner._placement(batch, capacity) == expected
+    # A long prefix must not affect the next short request.
+    assert runner._placement(1, 256) == (None, True)
+
+
+def test_pack_head_skips_unsupported_geometry_and_a2(policy):
+    a2 = policy._DeviceProfile(24, 128 * policy._MIB, False)
+    a3 = policy._DeviceProfile(20, 192 * policy._MIB, True)
+    for profile, vocab, quantized in [(a2, 151936, False), (a3, 32767, False), (a3, 151936, True)]:
+        state, _ = _draft_state(policy, 320, 7, quantized=quantized, vocab=vocab)
+        assert policy._pack_head(policy._eligible_head(state), None, None, profile, None) is None
+
+
+@pytest.mark.parametrize(
     ("quantized", "head_layout", "dense_layout", "eligible"),
     [
         (False, 2, 2, True),
@@ -269,3 +315,65 @@ def test_mode_leaves_unrelated_and_biased_projections_alone(policy):
     with policy._DraftLinears({"out": projection}, None, 3, None):
         assert torch.equal(F.linear(x, w, bias), ref)
         assert torch.equal(F.linear(x, w.clone()), x @ w.t())
+
+
+@pytest.mark.parametrize(
+    "local,rank,width,expected",
+    [
+        (19008, 320, 2560, True),
+        (32768, 192, 1536, True),
+        (8192, 128, 512, True),
+        (4097, 64, 256, False),
+        (4096, 65, 256, False),
+    ],
+)
+def test_native_head_uses_local_padded_weight_and_actual_rank(policy, local, rank, width, expected):
+    class Weight:
+        def __init__(self, rows, cols):
+            self.shape = (rows, cols)
+            self.ndim = 2
+            self.device = SimpleNamespace(type="npu", index=1)
+            self.dtype = torch.bfloat16
+
+        def size(self, dim):
+            return self.shape[dim]
+
+        def is_contiguous(self):
+            return True
+
+        def storage_offset(self):
+            return 0
+
+    head = SimpleNamespace(
+        quantized_up=None,
+        up_proj=SimpleNamespace(weight=Weight(local, rank), bias=None),
+        down_proj=SimpleNamespace(weight=Weight(rank, width)),
+    )
+    model = SimpleNamespace(
+        candidate_head_enabled=True,
+        candidate_rerank=False,
+        candidate_head=head,
+        local_vocab_size=local,
+        input_fc=SimpleNamespace(out_features=width),
+    )
+    assert (policy._local_bf16_head(model) is head.up_proj.weight) == expected
+    model.local_vocab_size += 1
+    assert policy._local_bf16_head(model) is None
+    model.local_vocab_size = local
+    head.up_proj.bias = True
+    assert policy._local_bf16_head(model) is None
+
+
+def test_native_head_requires_repeatable_replay_margin(policy):
+    assert policy._stable_replay_win([100] * 6, [85] * 5 + [101])
+    assert not policy._stable_replay_win([100] * 6, [86] * 6)
+    assert not policy._stable_replay_win([100] * 6, [50] * 4 + [110] * 2)
+    assert not policy._stable_replay_win([100] * 6, [0] * 6)
+
+
+def test_unselected_batch_uses_original_projection(policy):
+    original = SimpleNamespace(rollout_forward=lambda b, c: (b, c))
+    runner = policy._HeadExecution(original, None, None, (3, 5))
+    assert runner.rollout_forward(3, 200) == (3, 200)
+    with torch.inference_mode():
+        assert runner.rollout_forward(4, 200) == (4, 200)

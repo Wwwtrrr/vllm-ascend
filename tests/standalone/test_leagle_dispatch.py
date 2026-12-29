@@ -2,7 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Check Ascend LEAGLE routing without requiring an NPU runtime."""
 
+import importlib
 import importlib.util
+import logging
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -10,24 +12,28 @@ from types import ModuleType, SimpleNamespace
 import pytest
 import torch
 
+_SPECULATOR_MODULE = "vllm.v1.worker.gpu.spec_decode.leagle.speculator"
 
-def test_leagle_dispatch_keeps_its_own_speculator(monkeypatch):
+
+@pytest.fixture
+def adapter(monkeypatch):
+    monkeypatch.setitem(sys.modules, "vllm.logger", SimpleNamespace(logger=logging.getLogger(__name__)))
     config_module = ModuleType("vllm.config")
     config_module.VllmConfig = object
     config_module.CompilationMode = SimpleNamespace(NONE=0)
     monkeypatch.setitem(sys.modules, "vllm.config", config_module)
-    upstream_name = "vllm.v1.worker.gpu.spec_decode.leagle.speculator"
-    upstream = ModuleType(upstream_name)
+    upstream = ModuleType(_SPECULATOR_MODULE)
 
     class LEagleSpeculator:
         def __init__(self, config, device):
             self.config, self.device = config, device
+            self.full_draft = True
 
         def init_cudagraph_manager(self, cudagraph_mode):
-            self.graph_runner = SimpleNamespace(execution=self.execution)
+            self.graph_runner = SimpleNamespace(execution=self.execution) if self.full_draft else None
 
     upstream.LEagleSpeculator = LEagleSpeculator
-    monkeypatch.setitem(sys.modules, upstream_name, upstream)
+    monkeypatch.setitem(sys.modules, _SPECULATOR_MODULE, upstream)
     graph_name = "vllm.v1.worker.gpu.spec_decode.leagle.graph"
     graph_module = ModuleType(graph_name)
     graph_module.NativeLEagleGraphBackend = lambda api, device, cls: (api, device, cls)
@@ -38,6 +44,135 @@ def test_leagle_dispatch_keeps_its_own_speculator(monkeypatch):
     adapter = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(adapter)
     monkeypatch.setitem(sys.modules, name, adapter)
+    return adapter
+
+
+@pytest.mark.parametrize("width", [32, 64, 96, 128, 256])
+def test_scatter_checks_order_and_preserves_other_rows(adapter, width):
+    def scatter(dst, indices, values):
+        dst.index_copy_(0, indices.flatten(), values)
+
+    def damaged(dst, indices, values):
+        scatter(dst, indices, values)
+        dst[1].fill_(1)
+
+    assert adapter._probe_scatter(scatter, "cpu", width)
+    assert not adapter._probe_scatter(damaged, "cpu", width)
+    assert not adapter._probe_scatter(lambda *args: None, "cpu", width)
+
+
+@pytest.mark.parametrize(
+    ("mode", "layout", "eligible"),
+    [
+        ("available", "ND", True),
+        ("available", 2, True),
+        ("available", 0, True),
+        ("wrong_device", "ND", False),
+        ("missing", "ND", False),
+        ("no_bf16", "ND", False),
+        ("available", "FRACTAL_NZ", False),
+        ("available", 29, False),
+        ("wrong_dtype", "ND", False),
+    ],
+)
+def test_kv_preflight_requires_matching_device_layout_and_operator(adapter, monkeypatch, mode, layout, eligible):
+    device = torch.device("cpu")
+    backend = SimpleNamespace(
+        current_device=lambda: 2 if mode == "wrong_device" else device.index,
+        is_bf16_supported=lambda: mode != "no_bf16",
+    )
+    monkeypatch.setattr(torch, "get_device_module", lambda _: backend)
+    cache = torch.empty(3, 4, 2, 64, dtype=torch.bfloat16)
+    source = torch.empty(1, 2, 8, 64, dtype=torch.float32 if mode == "wrong_dtype" else cache.dtype)
+    selected = []
+    state = SimpleNamespace(
+        features=cache,
+        prefix_storage=[(cache, cache)],
+        new_kv=[(source, source)],
+        prepare_flat_kv_update=lambda op: selected.append(op) or True,
+    )
+    ops = SimpleNamespace(get_npu_format=lambda t: layout)
+    if mode != "missing":
+        ops.npu_scatter_nd_update_ = lambda dst, idx, x: dst.index_copy_(0, idx.flatten(), x)
+    assert adapter._prepare_scatter(state, ops) == eligible
+    assert len(selected) == int(eligible)
+
+
+def test_updates_reset_on_recapture_and_fail_independently(monkeypatch, adapter):
+    flags = SimpleNamespace(
+        VLLM_ASCEND_LEAGLE_FAST_DISPATCH=True,
+        VLLM_ASCEND_LEAGLE_FLAT_KV=True,
+        VLLM_ASCEND_LEAGLE_L2=False,
+        VLLM_ASCEND_LEAGLE_L2_HEAD=False,
+        VLLM_ASCEND_LEAGLE_QK_ROPE=False,
+    )
+    utils = SimpleNamespace(PIN_MEMORY=True)
+    monkeypatch.setitem(sys.modules, "vllm.utils.torch_utils", utils)
+    monkeypatch.setitem(sys.modules, "vllm_ascend", SimpleNamespace(envs=flags))
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace())
+    model = adapter.AscendLEagleSpeculator(None, None)
+    scheduler = SimpleNamespace(async_scheduling=False)
+    model.vllm_config = SimpleNamespace(scheduler_config=scheduler)
+    state = SimpleNamespace(
+        features=SimpleNamespace(device=SimpleNamespace(type="npu")),
+        fast_dispatch=False,
+        flat_kv_update=None,
+        begin_verdicts=object(),
+        prepare_flat_kv_update=object(),
+    )
+    model.execution = state
+
+    def fail(*args):
+        raise RuntimeError("unsupported by runtime")
+
+    def enable(state, ops):
+        state.flat_kv_update = object()
+        return True
+
+    monkeypatch.setattr(adapter, "_probe_dispatch", lambda _: True)
+    monkeypatch.setattr(adapter, "_prepare_scatter", enable)
+    model.init_cudagraph_manager("FULL")
+    assert state.fast_dispatch and state.flat_kv_update is not None
+    scheduler.async_scheduling = True
+    model.init_cudagraph_manager("FULL")
+    assert not state.fast_dispatch and state.flat_kv_update is not None
+    scheduler.async_scheduling, utils.PIN_MEMORY = False, False
+    model.init_cudagraph_manager("FULL")
+    assert not state.fast_dispatch
+    utils.PIN_MEMORY = True
+    monkeypatch.setattr(adapter, "_prepare_scatter", fail)
+    model.init_cudagraph_manager("FULL")
+    assert state.fast_dispatch and state.flat_kv_update is None
+    monkeypatch.setattr(adapter, "_prepare_scatter", enable)
+    monkeypatch.setattr(adapter, "_probe_dispatch", fail)
+    model.init_cudagraph_manager("FULL")
+    assert not state.fast_dispatch and state.flat_kv_update is not None
+    model.full_draft = False
+    model.init_cudagraph_manager("NONE")
+    assert not state.fast_dispatch and state.flat_kv_update is None
+
+
+def test_leagle_dispatch_keeps_its_own_speculator(monkeypatch, adapter):
+    def resolve_obj_by_qualname(qualname):
+        module_name, name = qualname.rsplit(".", 1)
+        return getattr(importlib.import_module(module_name), name)
+
+    def use_upstream(*args):
+        pytest.fail("LEAGLE must use the Ascend speculator")
+
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.utils.import_utils",
+        SimpleNamespace(resolve_obj_by_qualname=resolve_obj_by_qualname),
+    )
+    monkeypatch.setitem(sys.modules, "vllm.v1.worker.gpu.spec_decode", SimpleNamespace(init_speculator=use_upstream))
+    root = Path(__file__).resolve().parents[2]
+    env_spec = importlib.util.spec_from_file_location("ascend_envs", root / "vllm_ascend/envs.py")
+    envs = importlib.util.module_from_spec(env_spec)
+    env_spec.loader.exec_module(envs)
+    monkeypatch.setitem(sys.modules, "vllm_ascend", SimpleNamespace(envs=envs))
+    for flag in ("FAST_DISPATCH", "FLAT_KV", "QK_ROPE", "L2_HEAD"):
+        monkeypatch.delenv(f"VLLM_ASCEND_LEAGLE_{flag}", raising=False)
     spec = importlib.util.spec_from_file_location(
         "ascend_speculator_factory",
         root / "vllm_ascend/worker/v2/spec_decode/__init__.py",
@@ -48,13 +183,13 @@ def test_leagle_dispatch_keeps_its_own_speculator(monkeypatch):
         speculative_config=SimpleNamespace(
             method="leagle",
             enforce_eager=False,
-            speculator_config=SimpleNamespace(speculator_class=f"{upstream_name}.LEagleSpeculator"),
+            speculator_config=SimpleNamespace(speculator_class=f"{_SPECULATOR_MODULE}.LEagleSpeculator"),
         )
     )
     assert not factory.can_reuse_speculator(config)
     proposer = factory.init_speculator(config, "npu:0")
     assert type(proposer) is adapter.AscendLEagleSpeculator
-    assert isinstance(proposer, LEagleSpeculator)
+    assert isinstance(proposer, adapter.LEagleSpeculator)
     assert proposer.device == "npu:0"
     npu = SimpleNamespace(NPUGraph=object)
     monkeypatch.setattr(torch, "npu", npu, raising=False)
@@ -62,7 +197,7 @@ def test_leagle_dispatch_keeps_its_own_speculator(monkeypatch):
 
     l2 = ModuleType("vllm_ascend.worker.v2.spec_decode.leagle_l2")
     l2_execution = object()
-    l2.maybe_enable_l2 = lambda execution: l2_execution
+    l2.maybe_enable_l2 = lambda execution, *, pack_head: l2_execution
     monkeypatch.setitem(sys.modules, l2.__name__, l2)
     proposer.execution = object()
     monkeypatch.delenv("VLLM_ASCEND_LEAGLE_L2", raising=False)
@@ -117,12 +252,9 @@ def test_leagle_dispatch_keeps_its_own_speculator(monkeypatch):
     assert installed[-1] == (("int8", weight), {"release_source": True})
     proposer.model.candidate_head_enabled = False
     proposer.model.lm_head = SimpleNamespace(weight=weight)
-    proposer.model.set_quantized_lm_head = (
-        lambda head, **kwargs: installed.append(("full", head, kwargs))
-    )
+    proposer.model.set_quantized_lm_head = lambda head, **kwargs: installed.append(("full", head, kwargs))
     proposer.configure_lm_head_quantization()
     assert installed[-1] == ("full", ("int8", weight), {"release_source": True})
-
 
 
 @torch.inference_mode()
