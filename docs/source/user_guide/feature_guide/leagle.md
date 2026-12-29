@@ -220,6 +220,52 @@ transfer/offload are outside this path's scope.
 The worker logs `LEAGLE target input preparation captured in the FIA FULL target graph.`
 after capturing a supported target graph.
 
+### Experimental host dispatch for the drafter
+
+With the matching LEAGLE vLLM changes, `VLLM_ASCEND_LEAGLE_FAST_DISPATCH=1`
+opts into the host scheduling experiment. It defaults to off and requires V2,
+synchronous scheduling, pinned memory support and the optimized FULL draft
+executor. Set the flag before the worker starts. This option does not change
+the target compilation mode.
+
+Before capture the worker checks pinned copies in both directions and the
+event API on its own device. A failed check leaves the original schedule
+active. A batch with metadata on a different device, a different current
+device, or a non-vector or non-integer input uses synchronous readback.
+The scheduler and runtime checks run again when rebuilding a graph manager.
+
+The current stream queues rejection counts, sample counts and target positions
+for transfer to pinned host memory before submitting the projection. The host
+waits on the copy event before validating the prefix. Each update packs only
+the captured metadata bucket, with unused positions directed to private
+padding rows. Consecutive output rows share one copy. Nonconsecutive rows
+retain individual writes. Check token agreement and wall time for the actual
+device and workload before deployment.
+
+### Experimental contiguous KV updates
+
+`VLLM_ASCEND_LEAGLE_FLAT_KV=1` enables a separate BF16 optimization for
+the V2 draft graph. Set it before capture. It defaults to off and requires
+the matching vLLM worker and `torch_npu.npu_scatter_nd_update_`.
+
+The draft cache keeps its existing physical order of request, local KV
+head, position and head dimension. For each accepted position the worker
+computes the corresponding rows of the source and destination, gathers those
+rows, and updates the cache in place. Layers with the same local head count
+share indices. Buffers reserved for padding keep their distinct addresses.
+The worker probes a reordered scatter into scratch memory for each distinct
+head width. It checks the unchanged row as well. A missing operator or failed
+check leaves the reference update in place for all layers. The same applies
+to missing KV storage, incompatible strides or offsets, non-dense formats
+and a single local KV head in every layer. The largest padded bucket retains
+the reference update even if the valid token count is smaller. Other
+buckets share indices only among layers with the same local head count.
+These checks are independent of the L2 and RoPE options.
+
+This path has been measured on one A3
+with Qwen3-4B and a BF16 rank-320 draft head. Recheck other configurations,
+especially large prompt batches.
+
 ## Tensor-parallel LEAGLE
 
 Target and draft use the same TP group. For two NPUs:
@@ -301,7 +347,8 @@ Inference-time decomposition has been removed. Delete the obsolete
 ## Experimental L2 reuse for single-device draft graphs
 
 This experiment lets repeated draft steps reuse more of the decoder weights.
-The scoring head uses its native kernels. The default is off. Use an editable
+The scoring head uses its native kernels unless the separate head option is enabled.
+Both options default to off. Use an editable
 checkout and source the CANN 9.2 environment before building the optional
 projection kernel.
 
@@ -329,14 +376,84 @@ and the BF16 rank-320 head uses ND layout. The dense head uses 151,936
 vocabulary rows. The rank-320 head uses the checkpoint's draft vocabulary.
 Other shapes, multiple devices and missing kernel builds use native projections.
 
-The A3 profile uses 20 Cube cores and a 192 MiB L2 budget. On Ascend 910B (A2),
-the worker uses the Cube core count and L2 size reported by `torch_npu`. The A2
-path keeps native weights for projections that do not stream. It enables the
+### Optional single-token Q/K rotation and low-rank head placement
+
+With the matching vLLM LEAGLE attention hook, the Ascend C rotation kernel
+processes normalized Q and K together. It reads per-request cosines and sines
+from the current draft step, including slices of the full rollout. It rounds
+each product to BF16 before adding. It leaves the attention mask, GQA head
+order and KV cache writes to vLLM. Build and select it independently of L2.
+
+```bash
+bash csrc/leagle_rope/build.sh
+export VLLM_ASCEND_LEAGLE_QK_ROPE=1
+```
+
+The worker checks the hardware and compares both rotated tensors with the
+reference before graph capture. Unsupported device architectures, absent
+libraries and unsupported layouts keep the PyTorch operations. This experimental
+path requires single-token, contiguous BF16 Q/K, a multiple of 32 elements per
+head in the range 32 to 256, and aligned BF16 cosine/sine rows. It uses the
+local head counts and the device's reported vector core count.
+
+For the single-device A3 profile with a trained rank-320 main head, 151,936
+vocabulary entries and no reranking, an additional setting lets L2 placement
+account for how the vocabulary weight is read. Build the L2 library as above.
+
+```bash
+export VLLM_ASCEND_LEAGLE_L2=1
+export VLLM_ASCEND_LEAGLE_L2_HEAD=1
+```
+
+For BF16, the worker creates an extra 92.73 MiB NZ copy of the up-projection.
+Both native packed and streaming outputs must match the original before use.
+Single requests and buckets too large to free enough L2 space by streaming
+one MLP weight stream the vocabulary projection instead. Other buckets use
+native packed multiplication. For W8A8, the vocabulary multiplication remains
+native. The small-batch CANN 9.2 policy budgets space for the scales and the
+down-projection, treating the INT8 vocabulary weight as streaming. This cache
+estimate does not guarantee residency. Unsupported heads retain their previous
+placement. Accuracy and speed measurements cover A3 only.
+
+### Native BF16 scoring on other shapes
+
+With `VLLM_ASCEND_LEAGLE_L2_HEAD=1`, a direct BF16 candidate head can use
+the native CANN prepacked linear path independently of the specialized L2
+decoder. This path also works with `VLLM_ASCEND_LEAGLE_L2=0`. It does not
+invoke the custom streaming kernel. The worker keeps the original weights
+and may allocate one extra copy of the local up-projection. Include TP
+padding when budgeting that copy.
+
+The worker reads the actual rank, hidden width, local vocabulary size and
+capture buckets. It checks consistency of the two matrices. The local
+vocabulary and rank must be divisible by 16. For each eligible batch, one
+eager probe and three graph replays on new inputs must agree exactly.
+At least five of six interleaved NPU event comparisons must favor the
+packed graph, with a reduction of at least 15% in median replay time. These
+checks add startup cost. Timing is only a screening test for this linear
+operation. Model throughput can differ under cache pressure.
+
+The original weight stays active on uncertain, slower or numerically
+different batches. A sampled comparison cannot establish universal bitwise
+identity. Recheck representative generated tokens and acceptance on the
+actual checkpoint, especially after changing the runtime or TP degree.
+Changing the checkpoint or device requires rebuilding the graph manager.
+Restart and recapture after changing either option.
+
+### Device-specific L2 profiles
+
+The measured A3 profile uses 20 Cube cores and a 192 MiB L2 budget.
+When the runtime exposes an architecture, it must match the dav-2201
+binary. A conflicting architecture takes precedence over the device name.
+Other compatible profiles require a reported Cube core count and L2 size.
+On older runtimes without architecture metadata, only the existing
+910B and measured A3 profiles are considered. The conservative path keeps
+native weights for projections that do not stream. It enables the
 attention projections after exact BF16 checks against the native projections in
 all supported batch sizes. It includes each MLP projection in the cache policy
 only if its reordered kernel also passes those checks. The startup log reports
 the selected device and L2 budget. Measure replay accuracy and throughput on the
-installed A2 runtime before relying on the optimization.
+installed runtime before relying on the optimization.
 
 The attention projection weights stream past L2. Before capturing each bucket,
 the worker estimates the space needed by the input projection, MLP, output

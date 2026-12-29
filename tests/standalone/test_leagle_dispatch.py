@@ -11,7 +11,8 @@ import pytest
 import torch
 
 
-def test_leagle_dispatch_keeps_its_own_speculator(monkeypatch):
+@pytest.fixture
+def adapter(monkeypatch):
     config_module = ModuleType("vllm.config")
     config_module.VllmConfig = object
     config_module.CompilationMode = SimpleNamespace(NONE=0)
@@ -22,6 +23,9 @@ def test_leagle_dispatch_keeps_its_own_speculator(monkeypatch):
     class LEagleSpeculator:
         def __init__(self, config, device):
             self.config, self.device = config, device
+
+        def init_cudagraph_manager(self, full):
+            self.graph_runner = SimpleNamespace(execution=self.execution) if full else None
 
     upstream.LEagleSpeculator = LEagleSpeculator
     monkeypatch.setitem(sys.modules, upstream_name, upstream)
@@ -35,6 +39,102 @@ def test_leagle_dispatch_keeps_its_own_speculator(monkeypatch):
     adapter = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(adapter)
     monkeypatch.setitem(sys.modules, name, adapter)
+    return adapter
+
+
+@pytest.mark.parametrize("width", [32, 64, 96, 128, 256])
+def test_scatter_checks_order_and_preserves_other_rows(adapter, width):
+    def scatter(dst, indices, values):
+        dst.index_copy_(0, indices.flatten(), values)
+
+    def damaged(dst, indices, values):
+        scatter(dst, indices, values)
+        dst[1].fill_(1)
+
+    assert adapter._probe_scatter(scatter, "cpu", width)
+    assert not adapter._probe_scatter(damaged, "cpu", width)
+    assert not adapter._probe_scatter(lambda *args: None, "cpu", width)
+
+
+@pytest.mark.parametrize("mode", ["available", "wrong_device", "missing", "no_bf16", "nz", "wrong_dtype"])
+def test_kv_preflight_requires_matching_device_layout_and_operator(adapter, monkeypatch, mode):
+    device = torch.device("cpu")
+    backend = SimpleNamespace(
+        current_device=lambda: 2 if mode == "wrong_device" else device.index,
+        is_bf16_supported=lambda: mode != "no_bf16",
+    )
+    monkeypatch.setattr(torch, "get_device_module", lambda _: backend)
+    cache = torch.empty(3, 4, 2, 64, dtype=torch.bfloat16)
+    source = torch.empty(1, 2, 8, 64, dtype=torch.float32 if mode == "wrong_dtype" else cache.dtype)
+    selected = []
+    state = SimpleNamespace(
+        features=cache,
+        prefix_storage=[(cache, cache)],
+        new_kv=[(source, source)],
+        prepare_flat_kv_update=lambda op: selected.append(op) or True,
+    )
+    ops = SimpleNamespace(get_npu_format=lambda t: "FRACTAL_NZ" if mode == "nz" else "ND")
+    if mode != "missing":
+        ops.npu_scatter_nd_update_ = lambda dst, idx, x: dst.index_copy_(0, idx.flatten(), x)
+    assert adapter._prepare_scatter(state, ops) == (mode == "available")
+    assert len(selected) == int(mode == "available")
+
+
+def test_updates_reset_on_recapture_and_fail_independently(monkeypatch, adapter):
+    flags = SimpleNamespace(
+        VLLM_ASCEND_LEAGLE_FAST_DISPATCH=True,
+        VLLM_ASCEND_LEAGLE_FLAT_KV=True,
+        VLLM_ASCEND_LEAGLE_L2=False,
+        VLLM_ASCEND_LEAGLE_L2_HEAD=False,
+        VLLM_ASCEND_LEAGLE_QK_ROPE=False,
+    )
+    utils = SimpleNamespace(PIN_MEMORY=True)
+    monkeypatch.setitem(sys.modules, "vllm.utils.torch_utils", utils)
+    monkeypatch.setitem(sys.modules, "vllm_ascend", SimpleNamespace(envs=flags))
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace())
+    model = adapter.AscendLEagleSpeculator(None, None)
+    scheduler = SimpleNamespace(async_scheduling=False)
+    model.vllm_config = SimpleNamespace(scheduler_config=scheduler)
+    state = SimpleNamespace(
+        features=SimpleNamespace(device=SimpleNamespace(type="npu")),
+        fast_dispatch=False,
+        flat_kv_update=None,
+        begin_verdicts=object(),
+        prepare_flat_kv_update=object(),
+    )
+    model.execution = state
+
+    def fail(*args):
+        raise RuntimeError("unsupported by runtime")
+
+    def enable(state, ops):
+        state.flat_kv_update = object()
+        return True
+
+    monkeypatch.setattr(adapter, "_probe_dispatch", lambda _: True)
+    monkeypatch.setattr(adapter, "_prepare_scatter", enable)
+    model.init_cudagraph_manager(True)
+    assert state.fast_dispatch and state.flat_kv_update is not None
+    scheduler.async_scheduling = True
+    model.init_cudagraph_manager(True)
+    assert not state.fast_dispatch and state.flat_kv_update is not None
+    scheduler.async_scheduling, utils.PIN_MEMORY = False, False
+    model.init_cudagraph_manager(True)
+    assert not state.fast_dispatch
+    utils.PIN_MEMORY = True
+    monkeypatch.setattr(adapter, "_prepare_scatter", fail)
+    model.init_cudagraph_manager(True)
+    assert state.fast_dispatch and state.flat_kv_update is None
+    monkeypatch.setattr(adapter, "_prepare_scatter", enable)
+    monkeypatch.setattr(adapter, "_probe_dispatch", fail)
+    model.init_cudagraph_manager(True)
+    assert not state.fast_dispatch and state.flat_kv_update is not None
+    model.init_cudagraph_manager(False)
+    assert not state.fast_dispatch and state.flat_kv_update is None
+
+
+def test_leagle_dispatch_keeps_its_own_speculator(monkeypatch, adapter):
+    root = Path(__file__).resolve().parents[2]
     spec = importlib.util.spec_from_file_location(
         "ascend_speculator_factory",
         root / "vllm_ascend/worker/v2/spec_decode/__init__.py",
@@ -44,7 +144,7 @@ def test_leagle_dispatch_keeps_its_own_speculator(monkeypatch):
     config = SimpleNamespace(speculative_config=SimpleNamespace(method="leagle"))
     proposer = factory.init_speculator(config, "npu:0")
     assert type(proposer) is adapter.AscendLEagleSpeculator
-    assert isinstance(proposer, LEagleSpeculator)
+    assert isinstance(proposer, adapter.LEagleSpeculator)
     assert proposer.device == "npu:0"
     npu = SimpleNamespace(NPUGraph=object)
     monkeypatch.setattr(torch, "npu", npu, raising=False)
@@ -86,12 +186,9 @@ def test_leagle_dispatch_keeps_its_own_speculator(monkeypatch):
     assert installed[-1] == (("int8", weight), {"release_source": True})
     proposer.model.candidate_head_enabled = False
     proposer.model.lm_head = SimpleNamespace(weight=weight)
-    proposer.model.set_quantized_lm_head = (
-        lambda head, **kwargs: installed.append(("full", head, kwargs))
-    )
+    proposer.model.set_quantized_lm_head = lambda head, **kwargs: installed.append(("full", head, kwargs))
     proposer.configure_lm_head_quantization()
     assert installed[-1] == ("full", ("int8", weight), {"release_source": True})
-
 
 
 @torch.inference_mode()

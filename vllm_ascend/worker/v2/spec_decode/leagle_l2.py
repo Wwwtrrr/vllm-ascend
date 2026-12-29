@@ -9,6 +9,7 @@ globally. The mode is local to the capture thread and inactive on replay.
 import ctypes
 import logging
 from pathlib import Path
+from statistics import median
 from typing import NamedTuple
 
 import torch
@@ -39,6 +40,9 @@ _SHAPES = {
 # CANN 9.2.0, dav-2201: output columns per worker, K fragment width.
 _ORDERED = {"gate": (1024, 256), "down": (128, 512)}
 _NZ = 29
+# Leave close decisions on the original path. A small eager win can vanish
+# on replay, especially when the local vocabulary is small.
+_MAX_PACKED_TIME_RATIO = 0.85
 
 
 class _DeviceProfile(NamedTuple):
@@ -55,10 +59,22 @@ class _HeadProfile(NamedTuple):
 
 def _device_profile(name: str, properties) -> _DeviceProfile | None:
     cores = getattr(properties, "cube_core_num", 0)
-    if name.startswith("Ascend910_93") and cores == _A3_CORES:
-        return _DeviceProfile(cores, _A3_L2_BYTES, True)
     l2_bytes = getattr(properties, "L2_cache_size", 0)
-    if name.startswith("Ascend910B") and cores > 0 and l2_bytes > _RESERVE:
+    if type(cores) is not int or cores < 1 or type(l2_bytes) is not int or l2_bytes < 0:
+        return None
+    # A reported architecture takes precedence over the marketing name.
+    arch = ""
+    for key in ("npu_arch", "arch", "architecture"):
+        arch = str(getattr(properties, key, "") or "").strip().lower().replace("_", "-")
+        if arch:
+            break
+    if arch and arch not in ("2201", "dav-2201"):
+        return None
+    if name.startswith("Ascend910_93") and cores == _A3_CORES and l2_bytes in (0, _A3_L2_BYTES):
+        return _DeviceProfile(cores, _A3_L2_BYTES, True)
+    # Other compatible devices use the conservative unpacked path, subject
+    # to the existing per-projection exactness checks at their own core count.
+    if (arch or name.startswith("Ascend910B")) and l2_bytes > _RESERVE:
         return _DeviceProfile(cores, l2_bytes, False)
     return None
 
@@ -176,7 +192,7 @@ class _Projection:
         self.bypass = None
         self.indices = {}
         self.workers = profile.cube_cores
-        if name in _ATTENTION_PROJECTIONS:
+        if name in _ATTENTION_PROJECTIONS or name == "head":
             self.bypass = self.packed if profile.pack_cached_weights else ops.npu_format_cast(weight.detach(), _NZ)
         if name in _ORDERED:
             n, k = weight.shape
@@ -220,8 +236,10 @@ class _Projection:
 
 
 class _DraftLinears(TorchFunctionMode):
-    def __init__(self, projections, extra, batch, ops):
+    def __init__(self, projections, extra, batch, ops, *, stream_head=False):
         stream = (*_ATTENTION_PROJECTIONS, extra)
+        if stream_head:
+            stream = (*stream, "head")
         self.targets = {
             id(p.original): (p, key in stream)
             for key, p in projections.items()
@@ -253,6 +271,132 @@ class _DraftLinears(TorchFunctionMode):
         return func(*args, **kwargs)
 
 
+class _NativePackedHead:
+    """A CANN weight copy, independent of the custom decoder tile schedule."""
+
+    def __init__(self, weight, packed):
+        self.original = weight
+        self.packed = packed
+
+    def run(self, x, bypass):
+        assert not bypass
+        return F.linear(x, self.packed)
+
+
+class _HeadExecution:
+    def __init__(self, execution, projection, ops, batches):
+        self.execution = execution
+        self.head_projection = projection
+        self.ops = ops
+        self.packed_batches = frozenset(batches)
+
+    def __getattr__(self, name):
+        return getattr(self.execution, name)
+
+    def rollout_forward(self, batch, capacity):
+        if torch.is_grad_enabled() or batch not in self.packed_batches:
+            return self.execution.rollout_forward(batch, capacity)
+        with _DraftLinears({"head": self.head_projection}, None, batch, self.ops):
+            return self.execution.rollout_forward(batch, capacity)
+
+
+def _local_bf16_head(model):
+    if not model.candidate_head_enabled or model.candidate_rerank:
+        return None
+    head = model.candidate_head
+    if head is None or head.quantized_up is not None or head.up_proj is None:
+        return None
+    up, down = head.up_proj.weight, head.down_proj.weight
+    if up.ndim != 2 or down.ndim != 2 or head.up_proj.bias is not None:
+        return None
+    # Local vocabulary rows include TP padding. Never pack a global tensor
+    # into a shard or use a guessed rank to compute the cache footprint.
+    if up.shape != (model.local_vocab_size, down.size(0)) or down.size(1) != model.input_fc.out_features:
+        return None
+    if any(n <= 0 or n % 16 for n in up.shape):
+        return None
+    if up.dtype != torch.bfloat16 or down.dtype != up.dtype or up.device != down.device:
+        return None
+    if not up.is_contiguous() or up.storage_offset() or up.device.type != "npu":
+        return None
+    return up
+
+
+def _stable_replay_win(original, candidate):
+    return (
+        min(original + candidate) > 0
+        and median(candidate) <= _MAX_PACKED_TIME_RATIO * median(original)
+        and sum(b < a for a, b in zip(original, candidate)) >= 5
+    )
+
+
+def _qualify_batch(weight, packed, rows, gen, api):
+    """Validate the actual capture shape in a short-lived private graph pool."""
+    from vllm.v1.worker.gpu.spec_decode.leagle.graph import NativeLEagleGraphBackend
+
+    def sample():
+        return torch.randn((rows, 1, weight.size(1)), generator=gen, device="cpu", dtype=weight.dtype).to(weight.device)
+
+    x = sample()
+    if not torch.equal(F.linear(x, weight), F.linear(x, packed)):
+        return False
+    backend = NativeLEagleGraphBackend(api, weight.device, api.NPUGraph)
+    graphs = [backend.capture(lambda w=w: F.linear(x, w)) for w in (weight, packed)]
+    for _ in range(3):
+        x.copy_(sample())
+        graphs[0][0].replay()
+        expected = graphs[0][1].clone()
+        graphs[1][0].replay()
+        if not torch.equal(expected, graphs[1][1]):
+            return False
+    # Measure the exact operation used by the graph, outside timed service
+    # generation. Alternate order and check repeatability as well as medians.
+    first, last = (api.Event(enable_timing=True) for _ in range(2))
+    times = [[], []]
+    for i in range(6):
+        for arm in (i % 2, 1 - i % 2):
+            first.record()
+            graphs[arm][0].replay()
+            last.record()
+            last.synchronize()
+            times[arm].append(first.elapsed_time(last))
+    return _stable_replay_win(*times)
+
+
+@torch.inference_mode()
+def maybe_pack_native_head(execution):
+    """Optionally use native NZ in buckets without a custom head implementation."""
+    specialized = isinstance(execution, _CaptureExecution) and "head" in execution.projections
+    buckets = tuple(b for b in execution.batch_buckets if not specialized or b not in _ROWS)
+    if not buckets:
+        return execution
+    weight = _local_bf16_head(execution.model)
+    if weight is None:
+        return execution
+    try:
+        import torch_npu
+
+        api = torch.get_device_module(weight.device)
+        if api.current_device() != weight.device.index or str(torch_npu.get_npu_format(weight)) != "ND":
+            return execution
+        if hasattr(api, "is_bf16_supported") and not api.is_bf16_supported():
+            return execution
+        packed = (
+            execution.projections["head"].packed if specialized else torch_npu.npu_format_cast(weight.detach(), _NZ)
+        )
+        if packed.shape != weight.shape or str(torch_npu.get_npu_format(packed)) != "FRACTAL_NZ":
+            return execution
+        gen = torch.Generator(device="cpu").manual_seed(173)
+        selected = tuple(b for b in buckets if _qualify_batch(weight, packed, b, gen, api))
+    except (AttributeError, ImportError, RuntimeError, TypeError, ValueError) as exc:
+        _LOG.warning("LEAGLE native head check failed. Keeping the original weight (%s)", exc)
+        return execution
+    _LOG.info("LEAGLE native BF16 head shape=%s, checked=%s, selected NZ=%s", tuple(weight.shape), buckets, selected)
+    if not selected:
+        return execution
+    return _HeadExecution(execution, _NativePackedHead(weight, packed), torch_npu, selected)
+
+
 class _CaptureExecution:
     def __init__(self, execution, projections, ops, profile, head):
         self.execution = execution
@@ -266,6 +410,19 @@ class _CaptureExecution:
         self.bytes = {key: p.packed.nbytes for key, p in projections.items()}
         self.fixed_bytes = sum(self.bytes[k] for k in ("input", "gate", "down")) + head.cache_bytes
 
+    def _placement(self, batch, capacity):
+        size = self.fixed_bytes + self.kv_bytes_per_token * batch * (capacity + self.execution.tokens)
+        # On the measured A3, streaming the vocabulary projection helped
+        # single-request drafts and buckets too large to free enough space
+        # with either MLP projection. Other buckets can reuse the packed head.
+        stream_head = "head" in self.projections and (
+            batch == 1 or size + _RESERVE > self.profile.l2_bytes + self.bytes["gate"]
+        )
+        if stream_head:
+            size -= self.bytes["head"]
+        extra = _stream_extra(size, self.bytes["down"], self.bytes["gate"], self.profile, self.streamable)
+        return extra, stream_head
+
     def __getattr__(self, key):
         return getattr(self.execution, key)
 
@@ -273,14 +430,34 @@ class _CaptureExecution:
         state = self.execution
         if batch not in _ROWS or torch.is_grad_enabled():
             return state.rollout_forward(batch, capacity)
-        size = self.fixed_bytes + self.kv_bytes_per_token * batch * (capacity + state.tokens)
-        extra = _stream_extra(size, self.bytes["down"], self.bytes["gate"], self.profile, self.streamable)
-        with _DraftLinears(self.projections, extra, batch, self.ops):
+        extra, stream_head = self._placement(batch, capacity)
+        with _DraftLinears(self.projections, extra, batch, self.ops, stream_head=stream_head):
             return state.rollout_forward(batch, capacity)
 
 
+def _pack_head(head, launch, ops, profile, gen):
+    w = head.weight
+    if (
+        not profile.pack_cached_weights
+        or w.dtype != torch.bfloat16
+        or w.shape != (_HEAD[1], _R320_RANK)
+        or not w.is_contiguous()
+        or w.storage_offset() != 0
+    ):
+        return None
+    packed = _Projection("head", w, launch, ops, profile)
+    if str(ops.get_npu_format(packed.packed)) != "FRACTAL_NZ":
+        return None
+    for rows in _ROWS:
+        x = torch.randn((rows, 1, w.shape[1]), dtype=w.dtype, generator=gen, device="cpu").to(w.device)
+        ref = F.linear(x, w)
+        if any(not torch.equal(packed.run(x, bypass), ref) for bypass in (False, True)):
+            return None
+    return packed
+
+
 @torch.inference_mode()
-def maybe_enable_l2(execution):
+def maybe_enable_l2(execution, *, pack_head=False):
     """Build the opt-in profile before capture and preserve native fallback."""
     head = _eligible_head(execution)
     if head is None:
@@ -293,8 +470,14 @@ def maybe_enable_l2(execution):
     if torch.npu.current_device() != device.index or str(torch_npu.get_npu_format(head.weight)) != head.layout:
         _LOG.info("LEAGLE L2 uses native projections when the active device or scoring head layout differs")
         return execution
-    device_name = torch.npu.get_device_name(device)
-    profile = _device_profile(device_name, torch.npu.get_device_properties(device))
+    try:
+        if hasattr(torch.npu, "is_bf16_supported") and not torch.npu.is_bf16_supported():
+            return execution
+        device_name = torch.npu.get_device_name(device)
+        profile = _device_profile(device_name, torch.npu.get_device_properties(device))
+    except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+        _LOG.warning("LEAGLE L2 could not verify device capabilities (%s)", exc)
+        return execution
     if profile is None:
         _LOG.warning("LEAGLE L2 has no compatible device profile for %s. Keeping native projections.", device_name)
         return execution
@@ -344,6 +527,23 @@ def maybe_enable_l2(execution):
                 proj.bypass = None
                 proj.indices.clear()
                 break
+    if (
+        pack_head
+        and profile.pack_cached_weights
+        and head.weight.dtype == torch.int8
+        and head.weight.shape == (_R320_RANK, _HEAD[1])
+    ):
+        # In the small-M CANN per-token path the vocabulary weights stream.
+        # Keep the down projection and quantization scales in the cache budget.
+        head = head._replace(cache_bytes=head.cache_bytes - head.weight.nbytes)
+        _LOG.info("LEAGLE L2 uses the streaming W8A8 head budget")
+    elif pack_head:
+        packed = _pack_head(head, launch, torch_npu, profile, gen)
+        if packed is not None:
+            projections["head"] = packed
+            _LOG.info("LEAGLE packed BF16 scoring head enabled")
+        else:
+            _LOG.info("LEAGLE scoring head kept native after eligibility or accuracy check")
     _LOG.info(
         "LEAGLE L2 draft projections enabled on %s (%d Cube cores, %.1f MiB L2, %d steps, head input width %d, %s)",
         device_name,
