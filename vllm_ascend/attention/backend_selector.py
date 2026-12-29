@@ -40,6 +40,8 @@ QWEN_FA3_TARGETS = frozenset(
     }
 )
 
+LEAGLE_FA3_TARGETS = frozenset({"Qwen3ForCausalLM", "Qwen3_5MoeForConditionalGeneration"})
+
 
 def _is_supported_flash_attn_draft(spec: SpeculativeConfig, model_tag: str | None) -> bool:
     """Match supported target/draft pairs against the live loader tag."""
@@ -213,8 +215,11 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
     if (
         model_tag == "backbone"
         and spec.method == "leagle"
-        and "Qwen3ForCausalLM" in (config.model_config.hf_config.architectures or ())
+        and FlashAttentionNpu3Model.QWEN in profile.flash_attn_npu_3_models
+        and not LEAGLE_FA3_TARGETS.isdisjoint(config.model_config.hf_config.architectures or ())
     ):
+        # Hybrid Qwen models route only full attention here. Gated DeltaNet
+        # layers select their own backend independently.
         requested = get_ascend_config().leagle_target_device_fa3
         if requested is False:
             return False

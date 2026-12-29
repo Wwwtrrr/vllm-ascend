@@ -1215,6 +1215,15 @@ def _setup_worker_and_scheduler(
 
     refresh_block_size(vllm_config)
     cache_config = vllm_config.cache_config
+    # Hybrid block alignment runs after model loading. FA3 warms up earlier
+    # and needs its 128-token kernel page even when block_size was omitted.
+    if (
+        getattr(ascend_config, "leagle_target_device_fa3", None) is True
+        and vllm_config.model_config.is_hybrid
+        and not cache_config.user_specified_block_size
+        and cache_config.block_size < 128
+    ):
+        cache_config.block_size = 128
     if cache_config.cache_dtype == INT8_SWA_BF16 and cache_config.block_size not in (32, 64, 96, 128):
         # C2 halves the rows per page. Sparse attention and QLI require 16-row alignment.
         # Above 128 tokens, BF16 SWA pages exceed the 128 KiB C2 ring page.

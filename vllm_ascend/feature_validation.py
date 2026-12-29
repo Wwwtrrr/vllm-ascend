@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 
 import vllm.envs as envs_vllm
 
+from vllm_ascend.attention.backend_selector import LEAGLE_FA3_TARGETS
 from vllm_ascend.attention.context_parallel.generic_dcp import (
     get_producer_dcp_validator,
     validate_producer_dcp_config,
@@ -299,10 +300,21 @@ def _validate_leagle_target_device_fa3(vllm_config: VllmConfig, ascend_config: A
     option = "additional_config.leagle_target_device_fa3"
     spec = vllm_config.speculative_config
     target = vllm_config.model_config
-    if spec is None or spec.method != "leagle" or target is None or target.architecture != "Qwen3ForCausalLM":
-        raise ValueError(f"{option} requires a Qwen3ForCausalLM target with LEAGLE speculation.")
+    if spec is None or spec.method != "leagle" or target is None or target.architecture not in LEAGLE_FA3_TARGETS:
+        raise ValueError(f"{option} requires LEAGLE speculation with one of {sorted(LEAGLE_FA3_TARGETS)}.")
     if not requested:
         return
+    compilation = vllm_config.compilation_config
+    if target.architecture == "Qwen3_5MoeForConditionalGeneration":
+        from vllm.config.compilation import CUDAGraphMode
+
+        if not getattr(target.multimodal_config, "language_model_only", False):
+            raise ValueError(f"{option} requires language_model_only=True for hybrid Qwen targets.")
+        if compilation.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY:
+            raise ValueError(f"{option} requires cudagraph_mode=FULL_DECODE_ONLY for hybrid Qwen targets.")
+        # Gated DeltaNet still needs its recurrent state metadata before graph replay.
+        if ascend_config.leagle_target_input_full_graph:
+            raise ValueError(f"{option} requires leagle_target_input_full_graph=False for hybrid Qwen targets.")
     if ascend_config.leagle_target_input_full_graph and vllm_config.scheduler_config.max_num_seqs != 1:
         # Native FA3 captures the active request count as a host scalar.
         raise ValueError(f"{option} with leagle_target_input_full_graph requires max_num_seqs=1.")
@@ -313,7 +325,6 @@ def _validate_leagle_target_device_fa3(vllm_config: VllmConfig, ascend_config: A
     from packaging.version import InvalidVersion, Version
     from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 
-    compilation = vllm_config.compilation_config
     if (
         target.enforce_eager
         or compilation.cudagraph_mode is None

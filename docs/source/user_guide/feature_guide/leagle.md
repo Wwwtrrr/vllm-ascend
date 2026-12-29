@@ -146,7 +146,8 @@ For Qwen3 targets, it supports eager execution and FULL target/draft ACL graphs.
 For Qwen3.6-35B-A3B with a matching LEAGLE checkpoint, enable
 `language_model_only=True` in `LLM` or pass `--language-model-only` when serving.
 The hybrid target supports eager execution and `FULL_DECODE_ONLY` for LEAGLE.
-Use the standard target graph path for this model.
+For optional FA3 on the full-attention layers, see
+[Hybrid Qwen3.6 targets](#hybrid-qwen36-targets).
 
 It supports greedy draft proposals with the framework's
 normal target verification. Prefix caching, remote KV transfer, target LoRA,
@@ -229,11 +230,13 @@ after capturing a supported target graph.
 
 ## Target device-length FA3
 
-For A2/A3 Qwen3 targets using LEAGLE and a standard FULL graph mode, set
+For A2/A3 Qwen3 targets using LEAGLE and a supported graph mode, set
 `additional_config={"leagle_target_device_fa3": True}` on `LLM` or pass
 `--additional-config '{"leagle_target_device_fa3":true}'` when serving. Use
 matching BF16 or FP16 query and KV dtypes, 128-token KV blocks and a compatible
 `flash-attn-npu` installation at version `0.5.1.post1` or later.
+
+### Dense Qwen3 targets
 
 FA3 consumes the verified sequence lengths on the device. The target graph uses
 FA3 scheduling metadata, and native Qwen3 uses its per-layer RoPE cache.
@@ -250,6 +253,43 @@ To compare target FA3 with and without the combined graph, keep
 Compare target replay, output token agreement, accepted draft length, and TPOT
 on the same prompts. Use `leagle_target_device_fa3=False` for a FIA run or
 omit the key to use automatic backend selection.
+
+### Hybrid Qwen3.6 targets
+
+On Qwen3.6-35B-A3B (`Qwen3_5MoeForConditionalGeneration`), FA3 reads device
+lengths for full attention. Gated DeltaNet (GDN) keeps its existing backend
+and the CPU length snapshot corrected after draft rejection. The drafter
+keeps its own attention path. Leave `leagle_target_input_full_graph` off.
+
+This example uses two devices, one request and 15 draft tokens. The verification
+graph handles 16 tokens per request. Prefill runs eagerly.
+
+```python
+from vllm import LLM
+
+llm = LLM(
+    model="/path/to/Qwen3.6-35B-A3B",
+    language_model_only=True,
+    tensor_parallel_size=2,
+    max_num_seqs=1,
+    enable_prefix_caching=False,
+    enforce_eager=False,
+    async_scheduling=False,
+    block_size=128,
+    compilation_config={"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [16]},
+    speculative_config={
+        "method": "leagle",
+        "model": "/path/to/matching-leagle-checkpoint",
+        "num_speculative_tokens": 15,
+    },
+    additional_config={"leagle_target_device_fa3": True},
+)
+```
+
+Check the worker log for `LEAGLE target FA3 is active for full attention. Keeping GDN and the CPU length snapshot.`
+An explicit request fails at startup if the worker cannot confirm native FA3
+and standard GDN groups. Use `leagle_target_device_fa3=False` to compare FIA
+on the same prompts and check generated tokens, acceptance length and TPOT.
 
 ## Experimental host dispatch for the drafter
 

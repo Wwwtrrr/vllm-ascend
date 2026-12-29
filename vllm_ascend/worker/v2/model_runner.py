@@ -1665,25 +1665,54 @@ class NPUModelRunner(GPUModelRunner):
         from vllm_ascend.worker.v2.model_states.default import AscendModelState
         from vllm_ascend.worker.v2.spec_decode.leagle import AscendLEagleSpeculator
 
-        # Check the initialized consumers. FIA, hybrid model states, and paged
-        # drafters can still depend on rejection-corrected CPU counts.
+        # Validate the actual target groups after backend selection. A hybrid
+        # target must have both FA3 and GDN, possibly in multiple cache groups.
+        hybrid = self.model_config.architecture == "Qwen3_5MoeForConditionalGeneration"
+        expected_state: type = AscendModelState
+        builders: dict[type, tuple[type, ...]] = {DeviceFA3Backend: (AscendFlashAttentionMetadataBuilder,)}
+        if hybrid:
+            from vllm_ascend.attention.gdn_attn_builder import (
+                AscendGDNAttentionMetadataBuilder,
+                AscendGDNFusedAttentionBackend,
+                AscendGDNHostMetadataBuilder,
+            )
+            from vllm_ascend.worker.v2.model_states.mamba_hybrid import AscendMambaHybridModelState
+
+            expected_state = AscendMambaHybridModelState
+            builders[AscendGDNFusedAttentionBackend] = (AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder)
+
         groups = [group for cache_groups in self.attn_groups for group in cache_groups]
         if (
-            not groups
+            {group.backend for group in groups} != builders.keys()
             or any(
-                group.backend is not DeviceFA3Backend
-                or type(group.get_metadata_builder(0)) is not AscendFlashAttentionMetadataBuilder
+                not group.metadata_builders
+                or any(type(builder) not in builders[group.backend] for builder in group.metadata_builders)
                 for group in groups
             )
-            or type(self.model_state) is not AscendModelState
+            or type(self.model_state) is not expected_state
             or type(self.speculator) is not AscendLEagleSpeculator
             or bool(self.speculator.attn_groups or self.speculator.draft_attn_layer_names)
             or self.sync_spec_pp_cpu_counts
         ):
             raise RuntimeError(
-                "additional_config.leagle_target_device_fa3 requires native FA3 for every target attention group "
-                "and the standard LEAGLE draft without paged attention."
+                "additional_config.leagle_target_device_fa3 requires native FA3 for every full-attention group, "
+                "standard GDN on hybrid targets and the standard LEAGLE draft without paged attention."
             )
+        if hybrid:
+            # Hybrid cache pages can span several FA3 kernel blocks.
+            if any(
+                builder.block_size != 128
+                for group in groups
+                if group.backend is DeviceFA3Backend
+                for builder in group.metadata_builders
+            ):
+                raise RuntimeError("LEAGLE target FA3 requires 128-token attention kernel blocks.")
+            # Only the full-attention layers use device lengths. GDN metadata
+            # still consumes the CPU snapshot after speculative rejection.
+            self._leagle_target_device_lengths = False
+            logger.info_once("LEAGLE target FA3 is active for full attention. Keeping GDN and the CPU length snapshot.")
+            return
+
         self._leagle_target_device_lengths = True
         logger.info_once("LEAGLE target device-length FA3 is active; skipping the speculative CPU length snapshot.")
 

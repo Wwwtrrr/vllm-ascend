@@ -351,6 +351,7 @@ FIA = "vllm_ascend.attention.attention_v1.AscendAttentionBackend"
     "target,draft,tag,expected",
     [
         ("Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", "backbone", FA3),
+        ("Qwen3_5MoeForConditionalGeneration", "DFlash2DraftModel", "backbone", FA3),
         ("Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", "dflash_head", FA3),
         ("Qwen4ExpForCausalLM", "DFlash2DraftModel", "dflash_head", FA3),
         ("Qwen3_5ForConditionalGeneration", "Qwen3DFlashForCausalLM", "backbone", FIA),
@@ -379,24 +380,36 @@ def test_qwen_dflash2_fa3_routing(monkeypatch, dflash2_config, target, draft, ta
 
 
 @pytest.mark.parametrize(
-    ("device", "requested", "tag", "kv_dtype", "expected"),
+    ("target", "device", "requested", "tag", "head_size", "kv_dtype", "block_size", "expected"),
     [
-        ("A2", None, "backbone", "auto", FIA),
-        ("A2", True, "backbone", "auto", FA3),
-        ("A2", True, "leagle", "auto", FIA),
-        ("A2", True, "backbone", "float16", None),
-        ("A3", None, "backbone", "auto", FA3),
-        ("A3", False, "backbone", "auto", FIA),
-        ("A3", True, "backbone", "auto", FA3),
+        ("Qwen3ForCausalLM", "A2", None, "backbone", 128, "auto", 128, FIA),
+        ("Qwen3ForCausalLM", "A2", True, "backbone", 128, "auto", 128, FA3),
+        ("Qwen3ForCausalLM", "A2", True, "leagle", 128, "auto", 128, FIA),
+        ("Qwen3ForCausalLM", "A2", True, "backbone", 128, "float16", 128, None),
+        ("Qwen3ForCausalLM", "A3", None, "backbone", 128, "auto", 128, FA3),
+        ("Qwen3ForCausalLM", "A3", False, "backbone", 128, "auto", 128, FIA),
+        ("Qwen3ForCausalLM", "A3", True, "backbone", 128, "auto", 128, FA3),
+        ("Qwen3_5MoeForConditionalGeneration", "A2", True, "backbone", 256, "auto", 128, FA3),
+        ("Qwen3_5MoeForConditionalGeneration", "A3", True, "backbone", 256, "bfloat16", 128, FA3),
+        ("Qwen3_5MoeForConditionalGeneration", "A3", None, "backbone", 256, "auto", 128, FIA),
+        ("Qwen3_5MoeForConditionalGeneration", "A3", False, "backbone", 256, "auto", 128, FIA),
+        ("Qwen3_5MoeForConditionalGeneration", "A3", True, "leagle", 256, "auto", 128, FIA),
+        ("Qwen3_5MoeForConditionalGeneration", "A5", True, "backbone", 256, "auto", 128, FIA),
+        ("Qwen3_5MoeForConditionalGeneration", "A2", True, "backbone", 256, "float16", 128, None),
+        ("Qwen3_5MoeForConditionalGeneration", "A2", True, "backbone", 512, "auto", 128, None),
+        ("Qwen3_5MoeForConditionalGeneration", "A2", True, "backbone", 256, "auto", 64, None),
+        ("Qwen3_5ForConditionalGeneration", "A3", True, "backbone", 256, "auto", 128, FIA),
     ],
 )
-def test_leagle_target_device_fa3_routing(monkeypatch, dflash2_config, device, requested, tag, kv_dtype, expected):
+def test_leagle_target_device_fa3_routing(
+    monkeypatch, dflash2_config, target, device, requested, tag, head_size, kv_dtype, block_size, expected
+):
     from vllm_ascend.attention import backend_selector
     from vllm_ascend.device.hardware import AscendDeviceType
     from vllm_ascend.device.hardware_profile import get_hardware_profile
 
     config = dflash2_config
-    config.model_config.hf_config.architectures = ["Qwen3ForCausalLM"]
+    config.model_config.hf_config.architectures = [target]
     config.speculative_config.method = "leagle"
     config.speculative_config.target_model_config = config.model_config
     config.speculative_config.draft_model_config.architectures = ["LEagleDraftModel"]
@@ -409,7 +422,9 @@ def test_leagle_target_device_fa3_routing(monkeypatch, dflash2_config, device, r
         backend_selector, "get_ascend_config", lambda: SimpleNamespace(leagle_target_device_fa3=requested)
     )
     monkeypatch.setattr(backend_selector, "util", SimpleNamespace(find_spec=lambda _: object()))
-    selector = AttentionSelectorConfig(head_size=128, dtype=torch.bfloat16, kv_cache_dtype=kv_dtype, block_size=128)
+    selector = AttentionSelectorConfig(
+        head_size=head_size, dtype=torch.bfloat16, kv_cache_dtype=kv_dtype, block_size=block_size
+    )
     if expected is None:
         with pytest.raises(ValueError, match="matching FP16/BF16"):
             _select_attn_backend_cls(selector)

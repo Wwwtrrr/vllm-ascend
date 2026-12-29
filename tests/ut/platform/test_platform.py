@@ -39,6 +39,7 @@ from vllm_ascend.feature_validation import (
     _validate_eplb_config,
     _validate_full_graph_ep_lora,
     _validate_kv_load_failure_policy,
+    _validate_leagle_target_device_fa3,
     _validate_parallel_config,
     _validate_speculative_watermarking,
     _validate_target_dcp_config,
@@ -563,6 +564,68 @@ def test_speculative_watermarking_preserves_other_configs(draft_method, watermar
     spec = SimpleNamespace(draft_sample_method=draft_method, prefill_context_kv_only=kv_only) if draft_method else None
     config = SimpleNamespace(speculative_config=spec, watermark_config=object() if watermark else None)
     _validate_speculative_watermarking(config)
+
+
+_HYBRID_QWEN = "Qwen3_5MoeForConditionalGeneration"
+
+
+@pytest.mark.parametrize("requested", [None, False, True])
+def test_hybrid_leagle_fa3_default_page_before_model_load(requested):
+    config = TestNPUPlatform.mock_vllm_config()
+    config.model_config.is_hybrid = True
+    config.model_config.architecture = _HYBRID_QWEN
+    config.cache_config = CacheConfig()
+    original = config.cache_config.block_size
+    ascend = TestNPUPlatform.mock_vllm_ascend_config()
+    ascend.leagle_target_device_fa3 = requested
+    platform._setup_worker_and_scheduler(config, ascend)
+    assert config.cache_config.block_size == (128 if requested else original)
+    assert not config.cache_config.user_specified_block_size
+
+
+@pytest.mark.parametrize(
+    "architecture,mode,requested,text_only,merge_inputs,block_size,error",
+    [
+        (_HYBRID_QWEN, CUDAGraphMode.FULL_DECODE_ONLY, True, True, False, 128, None),
+        (_HYBRID_QWEN, CUDAGraphMode.FULL_DECODE_ONLY, True, True, False, None, None),
+        (_HYBRID_QWEN, CUDAGraphMode.FULL_DECODE_ONLY, True, True, False, 64, "block_size=128"),
+        (_HYBRID_QWEN, CUDAGraphMode.FULL_DECODE_ONLY, True, False, False, 128, "language_model_only"),
+        (_HYBRID_QWEN, CUDAGraphMode.FULL, True, True, False, 128, "FULL_DECODE_ONLY"),
+        (_HYBRID_QWEN, CUDAGraphMode.FULL_DECODE_ONLY, True, True, True, 128, "input_full_graph=False"),
+        (_HYBRID_QWEN, CUDAGraphMode.NONE, False, True, False, 128, None),
+        ("Qwen3ForCausalLM", CUDAGraphMode.FULL, True, True, True, 128, None),
+        ("LlamaForCausalLM", CUDAGraphMode.FULL, True, True, False, 128, "requires LEAGLE"),
+        ("LlamaForCausalLM", CUDAGraphMode.NONE, None, False, False, 128, None),
+    ],
+)
+def test_leagle_target_device_fa3_config(architecture, mode, requested, text_only, merge_inputs, block_size, error):
+    config = TestNPUPlatform.mock_vllm_config()
+    config.model_config.architecture = architecture
+    config.model_config.enforce_eager = mode == CUDAGraphMode.NONE
+    config.model_config.multimodal_config = SimpleNamespace(language_model_only=text_only)
+    config.speculative_config = SimpleNamespace(method="leagle", enable_adaptive_verification=False)
+    config.compilation_config.cudagraph_mode = mode
+    config.compilation_config.use_breakable_cudagraph = False
+    config.parallel_config.use_ubatching = False
+    config.parallel_config.tensor_parallel_size = 2
+    config.scheduler_config.max_num_seqs = 1
+    config.attention_config = AttentionConfig()
+    config.cache_config = CacheConfig(block_size=block_size)
+    ascend = TestNPUPlatform.mock_vllm_ascend_config()
+    ascend.leagle_target_device_fa3 = requested
+    ascend.leagle_target_input_full_graph = merge_inputs
+    ascend.sparse_kv_offload_config.enabled = False
+    ascend.rl_config.enabled = False
+    with (
+        patch(
+            "vllm_ascend.feature_validation.get_current_hardware_profile",
+            return_value=get_hardware_profile(AscendDeviceType.A3),
+        ),
+        patch("importlib.metadata.version", return_value="0.5.1.post1"),
+        patch("importlib.util.find_spec", return_value=object()),
+        pytest.raises(ValueError, match=error) if error else nullcontext(),
+    ):
+        _validate_leagle_target_device_fa3(config, ascend)
 
 
 @pytest.mark.skipif(vllm_version_is("0.36.0"), reason="Draft early exit was introduced in vLLM #63030")

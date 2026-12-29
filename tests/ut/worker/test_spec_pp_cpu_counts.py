@@ -98,7 +98,7 @@ def runner_cls(mamba_state_cls):
         "Parent": Parent,
         "MambaHybridModelState": mamba_state_cls,
         "get_mamba_cache_mode": get_mamba_cache_mode,
-        "QWEN_FA3_TARGETS": {"Qwen3_5ForConditionalGeneration"},
+        "QWEN_FA3_TARGETS": {"Qwen3_5ForConditionalGeneration", "Qwen3_5MoeForConditionalGeneration"},
         "contextmanager": contextmanager,
         "logger": Mock(),
         "np": np,
@@ -387,12 +387,38 @@ def leagle_fa3_runner(fa3_runner, monkeypatch):
         monkeypatch.setitem(sys.modules, name, module)
 
     runner = fa3_runner
+    runner.model_config.architecture = "Qwen3ForCausalLM"
     runner.model_state = model_state()
     runner.speculator = speculator()
     runner.speculator.attn_groups = []
     runner.speculator.draft_attn_layer_names = set()
     runner.speculative_config = SimpleNamespace(method="leagle")
-    runner.attn_groups = [[SimpleNamespace(backend=backend, get_metadata_builder=lambda _: builder())]]
+    runner.attn_groups = [[SimpleNamespace(backend=backend, metadata_builders=[builder()])]]
+    return runner
+
+
+@pytest.fixture
+def hybrid_leagle_fa3_runner(leagle_fa3_runner, mamba_state_cls, monkeypatch):
+    runner = leagle_fa3_runner
+    runner.model_config.architecture = "Qwen3_5MoeForConditionalGeneration"
+    runner.parallel_config = SimpleNamespace(tensor_parallel_size=2)
+    module = ModuleType("vllm_ascend.worker.v2.model_states.mamba_hybrid")
+    module.AscendMambaHybridModelState = mamba_state_cls
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    runner.model_state = mamba_state_cls()
+    gdn = ModuleType("vllm_ascend.attention.gdn_attn_builder")
+    gdn.AscendGDNFusedAttentionBackend = type("GDNBackend", (), {})
+    gdn.AscendGDNAttentionMetadataBuilder = type("GDNBuilder", (), {})
+    gdn.AscendGDNHostMetadataBuilder = type("GDNHostBuilder", (), {})
+    monkeypatch.setitem(sys.modules, gdn.__name__, gdn)
+    # Larger cache-manager pages can be split into 128-token kernel blocks.
+    fa3 = runner.attn_groups[0][0]
+    fa3.kv_cache_spec = SimpleNamespace(block_size=256)
+    fa3.metadata_builders[0].block_size = 128
+    runner.attn_groups = [
+        [SimpleNamespace(backend=gdn.AscendGDNFusedAttentionBackend, metadata_builders=[builder()])]
+        for builder in (gdn.AscendGDNAttentionMetadataBuilder, gdn.AscendGDNHostMetadataBuilder)
+    ] + [[], [fa3]]
     return runner
 
 
@@ -404,7 +430,7 @@ def test_leagle_device_fa3_rejects_unverified_length_consumers(leagle_fa3_runner
     elif case == "mixed":
         runner.attn_groups[0].append(SimpleNamespace(backend=object()))
     elif case == "cpu_builder":
-        runner.attn_groups[0][0].get_metadata_builder = lambda _: object()
+        runner.attn_groups[0][0].metadata_builders = [object()]
     elif case == "alternate_state":
         runner.model_state = object()
     elif case == "paged_draft":
@@ -414,6 +440,51 @@ def test_leagle_device_fa3_rejects_unverified_length_consumers(leagle_fa3_runner
     with pytest.raises(RuntimeError, match="requires native FA3"):
         runner._enable_leagle_target_device_lengths()
     assert not runner._can_skip_spec_cpu_length_sync()
+
+
+@pytest.mark.parametrize("case", ["no_gdn", "no_fa3", "fia", "gdn_builder", "empty_builders", "state", "block_size"])
+def test_hybrid_leagle_fa3_rejects_unexpected_groups(hybrid_leagle_fa3_runner, case):
+    runner = hybrid_leagle_fa3_runner
+    if case == "no_gdn":
+        runner.attn_groups = runner.attn_groups[-1:]
+    elif case == "no_fa3":
+        runner.attn_groups.pop()
+    elif case == "fia":
+        runner.attn_groups[-1].append(SimpleNamespace(backend=object()))
+    elif case == "gdn_builder":
+        runner.attn_groups[0][0].metadata_builders = [object()]
+    elif case == "empty_builders":
+        runner.attn_groups[-1][0].metadata_builders = []
+    elif case == "state":
+        runner.model_state = object()
+    else:
+        runner.attn_groups[-1][0].metadata_builders[0].block_size = 256
+    with pytest.raises(RuntimeError, match="requires native FA3|128-token"):
+        runner._enable_leagle_target_device_lengths()
+    assert not runner._can_skip_spec_cpu_length_sync()
+
+
+def test_hybrid_leagle_fa3_keeps_rejection_corrected_cpu_lengths(hybrid_leagle_fa3_runner):
+    runner = hybrid_leagle_fa3_runner
+    runner.initialize_spec_cpu_length_sync()
+    runner._enable_leagle_target_device_lengths()
+    assert not runner._leagle_target_device_lengths
+    assert not runner._can_skip_spec_cpu_length_sync()
+
+    runner.use_pp = False
+    runner.events = []
+    runner.device_count = 35
+    runner.num_computed_tokens_cpu = torch.zeros(1, dtype=torch.int32)
+    runner.num_computed_tokens_event = SimpleNamespace(synchronize=lambda: runner.events.append("wait"))
+    runner.postprocess_sampled(None, None, 2, 14)
+    runner.req_states = SimpleNamespace(req_id_to_index={"cached": 0}, num_computed_tokens_np=np.array([35]))
+    runner.input_buffers = SimpleNamespace(seq_lens_np=np.zeros(1, dtype=np.int32))
+    runner._update_seq_lens_cpu(
+        SimpleNamespace(scheduled_cached_reqs=SimpleNamespace(req_ids=["cached"])),
+        SimpleNamespace(req_ids=["cached"], idx_mapping_np=np.array([0]), num_scheduled_tokens=np.array([16])),
+    )
+    assert runner.events == ["copy", "reject", "wait"]
+    assert runner.input_buffers.seq_lens_np.tolist() == [35 - 14 + 16]
 
 
 @pytest.mark.parametrize("fixture_name", ["fa3_runner", "leagle_fa3_runner"])
