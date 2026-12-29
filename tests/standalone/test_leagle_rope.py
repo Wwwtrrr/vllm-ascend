@@ -64,7 +64,7 @@ def test_geometry_preserves_batch_pitch_and_rejects_unsafe_layouts(rope, batch, 
 def test_missing_library_preserves_native_path(rope, monkeypatch, tmp_path):
     monkeypatch.setattr(rope, "_LIBRARY", tmp_path / "absent.so")
     m = SimpleNamespace(layers=[SimpleNamespace(self_attn=SimpleNamespace(qk_rope_impl=None))])
-    rope.install_rope(m)
+    rope.install_rope(m, batch_buckets=(1,), steps=7)
     assert m.layers[0].self_attn.qk_rope_impl is None
 
 
@@ -74,6 +74,56 @@ def test_recapture_drops_stale_rotation_but_leaves_other_hooks(rope, monkeypatch
     old = rope.Rotate.__new__(rope.Rotate)
     other = object()
     layers = [SimpleNamespace(self_attn=SimpleNamespace(qk_rope_impl=hook)) for hook in (old, other)]
-    rope.install_rope(SimpleNamespace(layers=layers), enabled=enabled)
+    rope.install_rope(SimpleNamespace(layers=layers), batch_buckets=(1,), steps=7, enabled=enabled)
     assert layers[0].self_attn.qk_rope_impl is None
     assert layers[1].self_attn.qk_rope_impl is other
+
+
+def test_preflight_filters_each_capture_shape_and_pitch(rope, monkeypatch, tmp_path):
+    probes = []
+
+    class Probe(rope.Rotate):
+        def __init__(self, *args):
+            self.validated = None
+
+        def __call__(self, q, k, cos, sin):
+            probes.append(rope._geometry(q, k, cos, sin))
+            if q.size(0) == 2:
+                raise RuntimeError("unsupported bucket")
+            if q.size(0) == 4:
+                return q, k  # Wrong rotation must fail numerical validation.
+            return tuple(x * cos[:, None] + torch.cat((-x[..., 32:], x[..., :32]), -1) * sin[:, None] for x in (q, k))
+
+    library = tmp_path / "rope.so"
+    library.touch()
+    monkeypatch.setattr(rope, "_LIBRARY", library)
+    monkeypatch.setattr(rope, "Rotate", Probe)
+    monkeypatch.setattr(rope, "_vector_cores", lambda _: 1)
+    monkeypatch.setattr(torch, "npu", object(), raising=False)
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace())
+    device = torch.device("cpu")
+    layers = [
+        SimpleNamespace(
+            self_attn=SimpleNamespace(
+                qk_rope_impl=None,
+                q_proj=SimpleNamespace(weight=torch.empty(0)),
+                num_heads=12,
+                num_kv_heads=3,
+                head_dim=64,
+            )
+        )
+        for _ in range(2)
+    ]
+    model = SimpleNamespace(layers=layers)
+    batches = (1, 2, 4, 5)
+    rope.install_rope(model, batch_buckets=batches, steps=9)
+    hook = layers[0].self_attn.qk_rope_impl
+    assert hook is layers[1].self_attn.qk_rope_impl
+    assert probes == [(b, 12, 3, 64, 576, 576) for b in batches]
+    assert [hook._supports(device, sizes) for sizes in probes] == [True, False, False, True]
+    assert hook._supports(device, (1, 12, 3, 64, 64, 64))
+    assert not hook._supports(device, (5, 12, 3, 64, 576, 64))
+    assert not hook._supports(device, (5, 12, 1, 64, 576, 576))
+    assert not hook._supports(device, (3, 12, 3, 64, 576, 576))
+    rope.install_rope(model, batch_buckets=(1,), steps=2**30)
+    assert all(layer.self_attn.qk_rope_impl is None for layer in layers)

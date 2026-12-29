@@ -111,7 +111,12 @@ class AscendLEagleSpeculator(LEagleSpeculator):
             from vllm_ascend.worker.v2.spec_decode.leagle_rope import install_rope
 
             self._installed_rope = envs.VLLM_ASCEND_LEAGLE_QK_ROPE
-            install_rope(self.model, enabled=self._installed_rope)
+            install_rope(
+                self.model,
+                batch_buckets=self.execution.batch_buckets,
+                steps=self.execution.tokens,
+                enabled=self._installed_rope,
+            )
 
         if envs.VLLM_ASCEND_LEAGLE_L2:
             from vllm_ascend.worker.v2.spec_decode.leagle_l2 import maybe_enable_l2

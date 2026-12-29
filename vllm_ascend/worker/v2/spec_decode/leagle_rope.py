@@ -11,6 +11,8 @@ from vllm.logger import logger
 
 _LIBRARY = Path(__file__).with_name("libleagle_rope.so")
 _INT_MAX = 2**31 - 1
+# Bound the temporary BF16 inputs even for unusually long draft rollouts.
+_MAX_PROBE_BYTES = 16 * 1024**2
 
 
 def _vector_cores(npu):
@@ -70,12 +72,23 @@ class Rotate:
             raise ValueError("Unexpected LEAGLE RoPE tile")
         self.ops = ops
         self.cores = cores
+        self.validated = None
+
+    def _supports(self, device, sizes):
+        # Raw launches during preflight have no filter. Installed hooks only
+        # accept validated local heads and row pitches. A single row never
+        # uses the batch stride, which PyTorch can canonicalize on singleton axes.
+        if self.validated is None:
+            return True
+        b, nq, nk, d, c_stride, s_stride = sizes
+        pitch = self.validated.get((device, b, nq, nk, d))
+        return pitch is not None and (b == 1 or c_stride == s_stride == pitch)
 
     def __call__(self, q, k, cos, sin):
         if torch.is_grad_enabled() or q.device.type != "npu":
             return None
         sizes = _geometry(q, k, cos, sin)
-        if sizes is None or torch.npu.current_device() != q.device.index:
+        if sizes is None or not self._supports(q.device, sizes) or torch.npu.current_device() != q.device.index:
             return None
         # torch_npu exposes NCHW/ND as names or numeric ids.
         if any(self.ops.get_npu_format(t) not in ("NCHW", "ND", 0, 2) for t in (q, k, cos, sin)):
@@ -98,7 +111,7 @@ class Rotate:
 
 
 @torch.inference_mode()
-def install_rope(model, *, enabled=True):
+def install_rope(model, *, batch_buckets, steps, enabled=True):
     # The same worker can profile, drop a manager and capture again. Clear
     # only our own hooks, including when a library or device is no longer available.
     for layer in model.layers:
@@ -124,29 +137,34 @@ def install_rope(model, *, enabled=True):
     checked = {}
     for layer in model.layers:
         a = layer.self_attn
-        if not hasattr(a, "qk_rope_impl"):
+        if not hasattr(a, "qk_rope_impl") or a.qk_rope_impl is not None:
             continue
         device = a.q_proj.weight.device
-        shape = device, a.num_heads, a.num_kv_heads, a.head_dim
-        if shape not in checked:
-            try:
-                checked[shape] = _matches(rotate, gen, *shape)
-            except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
-                logger.warning("LEAGLE RoPE preflight failed on %s (%s)", shape, exc)
-                checked[shape] = False
-        if checked[shape]:
-            a.qk_rope_impl = rotate
-    logger.info("LEAGLE fused Q/K RoPE validation by head shape: %s", checked)
+        for batch in batch_buckets:
+            shape = device, batch, a.num_heads, a.num_kv_heads, a.head_dim
+            if shape not in checked:
+                try:
+                    checked[shape] = _matches(rotate, gen, *shape, steps)
+                except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+                    logger.warning("LEAGLE RoPE preflight failed on %s (%s)", shape, exc)
+                    checked[shape] = False
+            if checked[shape]:
+                a.qk_rope_impl = rotate
+    rotate.validated = {shape: shape[-1] * steps for shape, ok in checked.items() if ok}
+    logger.info("LEAGLE fused Q/K RoPE validation by head shape: %s (steps=%d)", checked, steps)
 
 
-def _matches(rotate, gen, device, nq, nk, d):
+def _matches(rotate, gen, device, batch, nq, nk, d, steps):
     def sample(n):
-        return torch.randn((2, n, 1, d), generator=gen, dtype=torch.bfloat16).to(device)
+        return torch.randn((batch, n, 1, d), generator=gen, dtype=torch.bfloat16).to(device)
 
-    if not 32 <= d <= 256 or d % 32:
+    if not 32 <= d <= 256 or d % 32 or min(batch, nq, nk, steps) < 1:
+        return False
+    if 2 * batch * (nq + nk + 2 * steps) * d > _MAX_PROBE_BYTES:
         return False
     q, k = sample(nq), sample(nk)
-    cos, sin = sample(3)[:, 1], sample(5)[:, 2]
+    # Match the strided [batch, 1, d] slices used by propose_cached().
+    cos, sin = sample(steps)[:, -1], sample(steps)[:, -1]
     pair = rotate(q, k, cos, sin)
     if pair is None:
         return False

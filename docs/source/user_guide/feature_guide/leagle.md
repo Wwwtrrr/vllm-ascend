@@ -388,23 +388,29 @@ export VLLM_ASCEND_LEAGLE_L2=1
 ```
 
 Start a fresh V2 worker with FULL decode graphs and the default fused
-projections, context KV reuse and static draft KV. The dense head profile uses
-15 speculative tokens and requires `leagle_lm_head_quantization="w8a8"`.
-A trained rank-320 SlimSpec head supports 7 or 15 speculative tokens with
-`leagle_candidate_rerank=false`. For BF16 scoring, omit both
+projections, context KV reuse and static draft KV. The decoder uses the
+same single-token projections at every step. Use any positive proposal
+length supported by your checkpoint and engine. Both dense vocabulary
+heads and direct trained candidate heads support BF16 and W8A8. For a
+candidate head, set `leagle_candidate_rerank=False` and use the checkpoint's
+trained rank, for example 320 or 640. For BF16 scoring, omit both
 `leagle_lm_head_quantization` and `leagle_release_quantized_source`. Use
-`leagle_lm_head_quantization="w8a8"` to quantize the vocabulary up-projection.
-The cache estimate includes the actual weights for both rank-320 projections.
-Eager execution and unsupported proposal lengths use native projections.
-Look for `LEAGLE L2 draft projections enabled` at startup. Setting the variable
-to 0 and restarting restores native capture.
+`leagle_lm_head_quantization="w8a8"` to quantize the vocabulary projection.
+The worker checks the active weights against the draft vocabulary and hidden
+width. W8A8 requires dimensions divisible by 32 and uses NZ layout. BF16
+uses ND layout. Decoder L2 alone does not copy the dense vocabulary matrix.
 
-The model profile covers a single physical Qwen3-4B draft layer visited once
-per token. It expects BF16 decoder projections, hidden width 2,560, FFN width
-9,728, and graph batches of 1, 2, 4 or 8. The W8A8 scoring head uses NZ layout
-and the BF16 rank-320 head uses ND layout. The dense head uses 151,936
-vocabulary rows. The rank-320 head uses the checkpoint's draft vocabulary.
-Other shapes, multiple devices and missing kernel builds use native projections.
+The custom kernel supports one physical draft layer with the Qwen3-4B
+projection shapes, including repeated visits to that layer. Its BF16 decoder
+has hidden width 2,560, fused QKV width 6,144, an output projection from
+4,096 to 2,560 and FFN width 9,728. The cache estimate counts shared weights once
+and includes separate draft histories for repeated attention visits.
+Before capture, the worker checks the actual draft batch buckets from 1 to 8.
+A numerical mismatch in a required projection keeps that bucket native.
+Look for `LEAGLE L2 draft projections enabled` and `batches=(...)` at startup.
+Larger buckets, other decoder shapes, multiple devices, reranking, eager
+execution and missing kernel builds retain native decoder projections.
+Setting the variable to 0 and restarting restores native capture.
 
 ### Optional single-token Q/K rotation and low-rank head placement
 
@@ -420,13 +426,16 @@ export VLLM_ASCEND_LEAGLE_QK_ROPE=1
 ```
 
 The worker checks the hardware and compares both rotated tensors with the
-reference before graph capture. Unsupported device architectures, absent
+reference for each local head shape and draft batch bucket before graph
+capture. It uses the configured step count for the cosine and sine row
+strides. A failed check or a probe exceeding 16 MiB of BF16 inputs leaves
+that bucket on the native path. Unsupported device architectures, absent
 libraries and unsupported layouts keep the PyTorch operations. This experimental
 path requires single-token, contiguous BF16 Q/K, a multiple of 32 elements per
 head in the range 32 to 256, and aligned BF16 cosine/sine rows. It uses the
 local head counts and the device's reported vector core count.
 
-For the single-device A3 profile with a trained rank-320 main head, 151,936
+For the single-device A3 profile with a trained rank-320 candidate head, 151,936
 vocabulary entries and no reranking, an additional setting lets L2 placement
 account for how the vocabulary weight is read. Build the L2 library as above.
 
@@ -480,7 +489,7 @@ On older runtimes without architecture metadata, only the existing
 910B and measured A3 profiles are considered. The conservative path keeps
 native weights for projections that do not stream. It enables the
 attention projections after exact BF16 checks against the native projections in
-all supported batch sizes. It includes each MLP projection in the cache policy
+each selected batch bucket. It includes each MLP projection in the cache policy
 only if its reordered kernel also passes those checks. The startup log reports
 the selected device and L2 budget. Measure replay accuracy and throughput on the
 installed runtime before relying on the optimization.
@@ -493,7 +502,8 @@ cannot guarantee a hit rate. Near the
 capacity boundary the extra gather can cost more than it saves.
 
 The A3 path keeps the original weights and about 360 MiB of extra packed
-decoder weights. The A2 path packs only weights that may stream. Both allocate
+decoder weights. The A2 path skips an MLP weight copy when streaming it
+could not free enough L2 even before accounting for KV. Both paths can allocate
 activation indices, graph storage and temporary packing buffers. To preserve
 BF16 results the MLP paths reorder
 both operands to follow the native K reduction order. The worker checks
@@ -504,7 +514,7 @@ acceptance and latency on your checkpoint before deployment.
 ### Compare on the same device
 
 Use a JSON list or mapping of token ID arrays from a held-out prompt set.
-Include at least four sequences of length 2,176 and eight of length 1,152.
+For the default suite, include at least four sequences of length 2,176 and eight of length 1,152.
 Run the commands from the plugin repository. Compare the throughput and
 per-request output hashes between the two JSON files. The benchmark times
 offline generation, including prefill and target verification, after warmup.
@@ -517,3 +527,17 @@ for mode in 0 1; do
       --prompts /path/to/prompts.json --output "leagle-l2-$mode.json"
 done
 ```
+
+The default suite requests 15 draft steps and W8A8. To compare a trained
+BF16 candidate head with seven draft steps and one request, append these
+arguments to each run. This case needs one token ID array of length at
+least 256. The benchmark uses FULL_DECODE_ONLY and derives target capture
+sizes from the step count and batch size.
+
+```bash
+--steps 7 --head candidate --head-dtype bf16 --batch-size 1 --prompt-length 256 --no-async-scheduling
+```
+
+Use `--head dense` for the dense vocabulary head or `--head auto` to follow
+the checkpoint. The report records requested options. Check the worker
+logs to see which batches actually passed validation.

@@ -115,9 +115,11 @@ def test_eager_and_unsupported_buckets_keep_reference(policy):
     )
     runner = policy._CaptureExecution.__new__(policy._CaptureExecution)
     runner.execution = state
+    runner.l2_batches = (1, 3)
     assert runner.rollout_forward(1, 4096) == (1, 4096)
     with torch.inference_mode():
         assert runner.rollout_forward(0, 256) == (0, 256)
+        assert runner.rollout_forward(2, 256) == (2, 256)
         assert runner.rollout_forward(9, 256) == (9, 256)
 
 
@@ -148,7 +150,7 @@ def _draft_state(policy, rank, steps, *, rerank=False, quantized=True, vocab=151
     candidate = (
         SimpleNamespace(
             quantized_up=head if quantized else None,
-            up_proj=None if quantized else SimpleNamespace(weight=weight((vocab, rank), torch.bfloat16)),
+            up_proj=None if quantized else SimpleNamespace(weight=weight((vocab, rank), torch.bfloat16), bias=None),
             down_proj=SimpleNamespace(weight=weight((rank, 2560), torch.bfloat16)),
         )
         if rank
@@ -173,10 +175,12 @@ def _draft_state(policy, rank, steps, *, rerank=False, quantized=True, vocab=151
         candidate_rerank=rerank,
         candidate_head=candidate,
         draft_vocab_size=vocab,
+        local_vocab_size=vocab,
+        lm_head=None if quantized else SimpleNamespace(weight=weight((vocab, 2560), torch.bfloat16), bias=None),
         quantized_lm_head=head if rank is None and quantized else None,
     )
     options = SimpleNamespace(reuse_context_kv=True, static_draft_kv=True, fused_projections=True)
-    return SimpleNamespace(model=model, options=options, tokens=steps, prefix_kv=()), head
+    return SimpleNamespace(model=model, options=options, tokens=steps, prefix_kv=(), batch_buckets=(1, 2, 3)), head
 
 
 @pytest.mark.parametrize(
@@ -185,16 +189,24 @@ def _draft_state(policy, rank, steps, *, rerank=False, quantized=True, vocab=151
         (320, 7, False, True, 151936, True),
         (320, 15, False, True, 151936, True),
         (320, 7, False, True, 32768, True),
-        (320, 6, False, True, 151936, False),
+        (320, 6, False, True, 151936, True),
+        (320, 0, False, True, 151936, False),
         (320, 7, True, True, 151936, False),
         (320, 7, False, False, 151936, True),
         (320, 15, False, False, 32768, True),
         (320, 7, True, False, 151936, False),
-        (640, 7, False, True, 151936, False),
-        (640, 7, False, False, 151936, False),
+        (640, 7, False, True, 151936, True),
+        (640, 7, False, False, 151936, True),
+        (256, 3, False, False, 32768, True),
+        (128, 9, False, True, 65536, True),
+        (63, 5, False, True, 65536, False),
+        (128, 5, False, True, 65535, False),
+        (4096, 5, False, False, 65536, False),
         (None, 15, False, True, 151936, True),
-        (None, 7, False, True, 151936, False),
-        (None, 15, False, False, 151936, False),
+        (None, 7, False, True, 151936, True),
+        (None, 15, False, False, 151936, True),
+        (None, 5, False, False, 32768, True),
+        (None, 3, False, True, 32768, True),
     ],
 )
 def test_l2_selects_the_live_scoring_weight(policy, rank, steps, rerank, quantized, vocab, expected):
@@ -206,17 +218,89 @@ def test_l2_selects_the_live_scoring_weight(policy, rank, steps, rerank, quantiz
         assert selected.weight is head.weight_int8
         assert selected.format_id == policy._NZ
     else:
-        assert selected.weight is state.model.candidate_head.up_proj.weight
+        linear = state.model.candidate_head.up_proj if rank else state.model.lm_head
+        assert selected.weight is linear.weight
         assert selected.format_id == policy._ND
 
 
-@pytest.mark.parametrize("quantized", [True, False])
-def test_r320_budget_reserves_both_head_weights(policy, quantized):
-    profile = policy._DeviceProfile(20, 192 * policy._MIB, True)
-    state, head = _draft_state(policy, 320, 7, quantized=quantized)
+def test_l2_rejects_inconsistent_head_and_decoder_geometry(policy):
+    state, head = _draft_state(policy, 640, 9)
+    head.weight_scale.shape = (1,)
+    assert policy._eligible_head(state) is None
+    state, _ = _draft_state(policy, 640, 9, quantized=False)
+    state.model.candidate_head.up_proj.weight.shape = (151936, 320)
+    assert policy._eligible_head(state) is None
+    state, _ = _draft_state(policy, None, 5, quantized=False)
+    state.model.layers[0]._gate_up_weight.shape = (12288, 2560)
+    assert policy._eligible_head(state) is None
+
+
+@pytest.mark.parametrize("rank,skipped", [(320, ("down",)), (640, ("gate", "down")), (None, ("gate", "down"))])
+def test_a2_avoids_mlp_copies_that_cannot_free_enough_space(policy, rank, skipped):
+    state, _ = _draft_state(policy, rank, 7, quantized=False)
+    profile = policy._DeviceProfile(20, 192 * policy._MIB, False)
+    weights = policy._weights(state.model.layers[0], state.model)
+    sizes = {key: w.nbytes for key, w in weights.items()}
+    fixed = policy._fixed_bytes(sizes, policy._eligible_head(state))
+    excess = fixed + policy._RESERVE - profile.l2_bytes
+    assert tuple(k for k in ("gate", "down") if sizes[k] < excess) == skipped
+    for key in skipped:
+        proj = policy._Projection(key, weights[key], None, None, profile, min_excess=excess)
+        assert proj.packed is weights[key] and proj.bypass is None and not proj.indices
+
+
+def test_l2_validates_only_live_buckets_and_isolates_mismatch(policy):
+    weights = torch.ones(2, 4, dtype=torch.bfloat16)
+    seen = []
+
+    def run(x, bypass):
+        seen.append((x.shape[0], bypass))
+        y = F.linear(x, weights)
+        return y + 1 if x.shape[0] == 2 and bypass else y
+
+    proj = SimpleNamespace(original=weights, packed=weights, bypass=weights, run=run)
+    selected = policy._validated_batches(
+        {"qkv": proj},
+        SimpleNamespace(get_npu_format=lambda w: "FRACTAL_NZ"),
+        policy._DeviceProfile(20, 192 * policy._MIB, True),
+        (1, 2, 3),
+        torch.Generator().manual_seed(17),
+    )
+    assert selected == (1, 3)
+    assert seen == [(b, bypass) for b in (1, 2, 3) for bypass in (False, True)]
+
+
+def test_shared_layer_accounts_for_repeated_draft_histories(policy):
+    state, _ = _draft_state(policy, 640, 5, quantized=False)
+    state.model.attention_depth = 2
+    state.model.layers[0].ffn_loops = 2
+    head = policy._eligible_head(state)
     weights = policy._weights(state.model.layers[0], state.model)
     projections = {name: SimpleNamespace(packed=w, bypass=w) for name, w in weights.items()}
-    rollout = policy._CaptureExecution(state, projections, None, profile, policy._eligible_head(state))
+    state.prefix_kv = ((torch.empty(1, 8, 128, 128, dtype=torch.bfloat16, device="meta"),) * 2,)
+    runner = policy._CaptureExecution(
+        state, projections, None, policy._DeviceProfile(20, 192 * policy._MIB, False), head, state.batch_buckets
+    )
+    # Set the budget exactly at the point where extra attention history
+    # requires streaming down, but a single visit would still fit.
+    runner.profile = runner.profile._replace(
+        l2_bytes=runner.fixed_bytes + (128 + 5) * 4096 + policy._RESERVE - runner.bytes["down"] // 20
+    )
+    assert runner._placement(1, 128) == ("down", False)
+    state.model.attention_depth = 1
+    assert runner._placement(1, 128) == (None, False)
+
+
+@pytest.mark.parametrize("rank", [320, 640])
+@pytest.mark.parametrize("quantized", [True, False])
+def test_budget_reserves_both_candidate_weights(policy, quantized, rank):
+    profile = policy._DeviceProfile(20, 192 * policy._MIB, True)
+    state, head = _draft_state(policy, rank, 7, quantized=quantized)
+    weights = policy._weights(state.model.layers[0], state.model)
+    projections = {name: SimpleNamespace(packed=w, bypass=w) for name, w in weights.items()}
+    rollout = policy._CaptureExecution(
+        state, projections, None, profile, policy._eligible_head(state), state.batch_buckets
+    )
     decoder_bytes = sum(weights[k].nbytes for k in ("input", "gate", "down"))
     candidate = state.model.candidate_head
     up_bytes = head.weight_int8.nbytes + head.weight_scale.nbytes if quantized else candidate.up_proj.weight.nbytes
@@ -234,7 +318,7 @@ def test_packed_scoring_weight_accounted_once(policy, batch, capacity, expected)
     weights = policy._weights(state.model.layers[0], state.model)
     weights["head"] = head.weight
     projections = {name: SimpleNamespace(packed=w, bypass=w) for name, w in weights.items()}
-    runner = policy._CaptureExecution(state, projections, None, profile, head)
+    runner = policy._CaptureExecution(state, projections, None, profile, head, policy._ROWS)
     runner.kv_bytes_per_token = 2 * 8 * 128 * 2
     assert runner._placement(batch, capacity) == expected
     # A long prefix must not affect the next short request.
@@ -244,9 +328,15 @@ def test_packed_scoring_weight_accounted_once(policy, batch, capacity, expected)
 def test_pack_head_skips_unsupported_geometry_and_a2(policy):
     a2 = policy._DeviceProfile(24, 128 * policy._MIB, False)
     a3 = policy._DeviceProfile(20, 192 * policy._MIB, True)
-    for profile, vocab, quantized in [(a2, 151936, False), (a3, 32767, False), (a3, 151936, True)]:
-        state, _ = _draft_state(policy, 320, 7, quantized=quantized, vocab=vocab)
-        assert policy._pack_head(policy._eligible_head(state), None, None, profile, None) is None
+    for profile, rank, vocab, quantized in [
+        (a2, 320, 151936, False),
+        (a3, 320, 32767, False),
+        (a3, 320, 151936, True),
+        (a3, 640, 151936, False),
+        (a3, None, 151936, False),
+    ]:
+        state, _ = _draft_state(policy, rank, 7, quantized=quantized, vocab=vocab)
+        assert policy._pack_head(policy._eligible_head(state), None, None, profile, None, state.batch_buckets) is None
 
 
 @pytest.mark.parametrize(
