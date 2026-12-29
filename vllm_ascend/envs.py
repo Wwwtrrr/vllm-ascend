@@ -40,6 +40,19 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Non-sensitive. 0 (default) uses native projections, 1 enables the
     # optional Ascend C library for eligible FULL decode graphs.
     "VLLM_ASCEND_LEAGLE_L2": lambda: _strict_binary_env("VLLM_ASCEND_LEAGLE_L2"),
+    # Optional BF16 single-token Q/K rotation in LEAGLE draft graphs.
+    # Non-sensitive. 0 (default) uses PyTorch, 1 checks the Ascend C library.
+    "VLLM_ASCEND_LEAGLE_QK_ROPE": lambda: _strict_binary_env("VLLM_ASCEND_LEAGLE_QK_ROPE"),
+    # Non-sensitive. 1 also probes native NZ for other BF16 low-rank buckets.
+    # The validated specializations can additionally adjust L2 placement.
+    # 0 (default) preserves native head placement and the original cache budget.
+    "VLLM_ASCEND_LEAGLE_L2_HEAD": lambda: _strict_binary_env("VLLM_ASCEND_LEAGLE_L2_HEAD"),
+    # Non-sensitive. 1 overlaps verification metadata and LEAGLE projection
+    # for synchronous FULL graphs. 0 (default) keeps the standard schedule.
+    "VLLM_ASCEND_LEAGLE_FAST_DISPATCH": lambda: _strict_binary_env("VLLM_ASCEND_LEAGLE_FAST_DISPATCH"),
+    # Non-sensitive. 1 writes contiguous BF16 draft KV rows by physical index.
+    # 0 (default) keeps indexed updates on the original views.
+    "VLLM_ASCEND_LEAGLE_FLAT_KV": lambda: _strict_binary_env("VLLM_ASCEND_LEAGLE_FLAT_KV"),
     # max compile thread number for package building. Usually, it is set to
     # the number of CPU cores. If not set, the default value is None, which
     # means all number of CPU cores will be used.
