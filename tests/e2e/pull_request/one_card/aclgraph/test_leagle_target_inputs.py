@@ -4,6 +4,7 @@
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 import torch
 import torch_npu  # noqa: F401
 from vllm.config import CUDAGraphMode
@@ -59,6 +60,55 @@ def test_target_input_full_graph_replays_with_fewer_requests_and_fia_padding():
         graph.replay()
         torch.testing.assert_close(preparation.output.cpu(), torch.full_like(expected_rows, 9))
         torch.testing.assert_close(tables.slot_mappings.cpu(), torch.full((1, 12), -1, dtype=torch.int32))
+
+
+@pytest.mark.parametrize("width", [8, 16])
+def test_hybrid_leagle_target_graph_replays_text_positions_and_slots(width):
+    device = torch.device("npu", 0)
+    torch.npu.set_device(device)
+    tables = AscendBlockTables([256, 128], 1, width, [1, 3], device, slot_mapping_enabled=[False, True])
+    original_rows = [table.data_ptr() for table in tables.input_block_tables]
+    tables.block_tables[1].gpu[0, :3].copy_(torch.tensor([2, 5, 1], dtype=torch.int32))
+    inputs = AscendInputBuffers(1, width, device)
+    mrope = torch.full((3, width + 1), -1, dtype=torch.int64, device=device)
+    computed = torch.zeros(1, dtype=torch.int32, device=device)
+    states = SimpleNamespace(
+        num_computed_tokens=SimpleNamespace(gpu=computed),
+        last_sampled_tokens=torch.tensor([[10]], device=device),
+        draft_tokens=torch.arange(11, 10 + width, device=device).unsqueeze(0),
+    )
+    preparation = LEagleTargetInputGraph(tables, inputs, states, hybrid=True, mrope_positions=mrope)
+    assert original_rows == [table.data_ptr() for table in tables.input_block_tables]
+    desc = BatchExecutionDescriptor(CUDAGraphMode.FULL, num_tokens=width, num_reqs=1)
+    graph = torch.npu.NPUGraph()
+    stream = torch.npu.Stream()
+    with torch.npu.stream(stream):
+        stream.wait_stream(torch.npu.default_stream())
+        preparation.prepare(desc)
+        with torch.npu.graph(graph, stream=stream):
+            preparation.prepare(desc)
+
+        # A partial acceptance, then a complete one, crossing a KV page.
+        for count in (120, 122, 122 + width):
+            computed.fill_(count)
+            inputs.input_ids.zero_()
+            inputs.query_start_loc.copy_(torch.tensor([0, width, width], dtype=torch.int32))
+            idx = preparation.stage(np.array([0], dtype=np.int64), np.array([110], dtype=np.int32))
+            preparation.stage_logits_offsets(np.array([0, width], dtype=np.int32))
+            prepare_pos_seq_lens(idx, inputs.query_start_loc, computed, inputs.positions, inputs.seq_lens)
+            expected = torch.zeros_like(tables.slot_mappings)
+            tables.compute_slot_mappings(idx, inputs.query_start_loc, inputs.positions, width, out=expected)
+            graph.replay()
+            torch.testing.assert_close(tables.slot_mappings.cpu(), expected.cpu())
+            assert inputs.seq_lens.tolist() == [count + width]
+            assert inputs.input_ids.tolist() == list(range(10, 10 + width))
+            assert mrope.tolist() == [list(range(count, count + width)) + [-1]] * 3
+            assert preparation.logits_indices.tolist() == list(range(width))
+
+        preparation.prepare_dummy()
+        mrope.fill_(-1)
+        graph.replay()
+        assert (mrope.cpu() == -1).all()
 
 
 def test_target_token_preparation_matches_graph_external_kernels_across_replays():

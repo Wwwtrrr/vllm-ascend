@@ -9,7 +9,7 @@ import sys
 from contextlib import contextmanager
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from unittest.mock import Mock
 
 import numpy as np
@@ -57,6 +57,8 @@ def runner_cls(mamba_state_cls):
             "_can_skip_spec_cpu_length_sync",
             "initialize_spec_cpu_length_sync",
             "_enable_leagle_target_device_lengths",
+            "_init_leagle_target_input_graph",
+            "prepare_attn",
             "postprocess_sampled",
             "postprocess_num_computed_tokens",
             "_update_seq_lens_cpu",
@@ -400,6 +402,9 @@ def leagle_fa3_runner(fa3_runner, monkeypatch):
 @pytest.fixture
 def hybrid_leagle_fa3_runner(leagle_fa3_runner, mamba_state_cls, monkeypatch):
     runner = leagle_fa3_runner
+    runner.vllm_config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(async_scheduling=True), max_concurrent_batches=2
+    )
     runner.model_config.architecture = "Qwen3_5MoeForConditionalGeneration"
     runner.parallel_config = SimpleNamespace(tensor_parallel_size=2)
     module = ModuleType("vllm_ascend.worker.v2.model_states.mamba_hybrid")
@@ -464,8 +469,11 @@ def test_hybrid_leagle_fa3_rejects_unexpected_groups(hybrid_leagle_fa3_runner, c
     assert not runner._can_skip_spec_cpu_length_sync()
 
 
-def test_hybrid_leagle_fa3_keeps_rejection_corrected_cpu_lengths(hybrid_leagle_fa3_runner):
+@pytest.mark.parametrize("asynchronous,concurrent", [(True, 2), (True, 1), (False, 2)])
+def test_hybrid_leagle_fa3_keeps_rejection_corrected_cpu_lengths(hybrid_leagle_fa3_runner, asynchronous, concurrent):
     runner = hybrid_leagle_fa3_runner
+    runner.vllm_config.scheduler_config.async_scheduling = asynchronous
+    runner.vllm_config.max_concurrent_batches = concurrent
     runner.initialize_spec_cpu_length_sync()
     runner._enable_leagle_target_device_lengths()
     assert not runner._leagle_target_device_lengths
@@ -485,6 +493,98 @@ def test_hybrid_leagle_fa3_keeps_rejection_corrected_cpu_lengths(hybrid_leagle_f
     )
     assert runner.events == ["copy", "reject", "wait"]
     assert runner.input_buffers.seq_lens_np.tolist() == [35 - 14 + 16]
+
+
+def test_hybrid_leagle_fa3_sync_uses_corrected_scheduler_counts(hybrid_leagle_fa3_runner):
+    runner = hybrid_leagle_fa3_runner
+    runner.vllm_config.scheduler_config.async_scheduling = False
+    runner.vllm_config.max_concurrent_batches = 1
+    runner.initialize_spec_cpu_length_sync()
+    runner._enable_leagle_target_device_lengths()
+    assert runner._can_skip_spec_cpu_length_sync()
+    assert not runner._leagle_target_device_lengths  # GDN still needs host lengths.
+    runner.use_pp = False
+    runner.events = []
+    runner.device_count = 35
+    runner.num_computed_tokens_event = SimpleNamespace(synchronize=lambda: pytest.fail("stale snapshot"))
+    runner.postprocess_sampled(None, None, 2, 14)
+    # update_requests has already applied the scheduler's 14 rejected tokens.
+    runner.req_states = SimpleNamespace(req_id_to_index={"cached": 1}, num_computed_tokens_np=np.array([81, 21]))
+    runner.input_buffers = SimpleNamespace(seq_lens_np=np.zeros(1, dtype=np.int32))
+    runner._update_seq_lens_cpu(
+        SimpleNamespace(scheduled_cached_reqs=SimpleNamespace(req_ids=["cached"])),
+        SimpleNamespace(req_ids=["cached"], idx_mapping_np=np.array([1]), num_scheduled_tokens=np.array([16])),
+    )
+    assert runner.events == ["reject"]
+    assert runner.input_buffers.seq_lens_np.tolist() == [37]
+
+
+@pytest.mark.parametrize("use_fa3", [False, True])
+@pytest.mark.parametrize("max_reqs", [1, 4])
+def test_hybrid_leagle_graph_preserves_gdn_tables(hybrid_leagle_fa3_runner, monkeypatch, use_fa3, max_reqs):
+    runner = hybrid_leagle_fa3_runner
+    mode = SimpleNamespace(has_full_cudagraphs=lambda: True)
+    graph = type("Graph", (), {"_prepare_fullgraph_inputs": Mock(), "cudagraph_mode": mode})
+    runner.cudagraph_manager = graph()
+    runner.vllm_config.scheduler_config = SimpleNamespace(async_scheduling=False, max_num_seqs=max_reqs)
+    runner.vllm_config.max_concurrent_batches = 1
+    runner.vllm_config.kv_transfer_config = None
+    runner.model_config.enforce_eager = False
+    runner.model_state.rope_state = SimpleNamespace(num_dims=3, positions=torch.zeros(3, 65, dtype=torch.int64))
+    runner.model_state.num_new_sampled_tokens_per_step = 1
+    runner.model_state.mamba_prefix_caching = False
+    runner.ascend_config = SimpleNamespace(
+        leagle_target_device_fa3=use_fa3, sparse_kv_offload_config=SimpleNamespace(enabled=False)
+    )
+    runner.speculative_config.speculator_config = SimpleNamespace(parallel_drafting=False)
+    runner.uses_inputs_embeds = runner.use_pp = False
+    runner._skip_shared_rope_update = True
+    runner.extensible_kv_cache = runner.pcp_manager = runner.adaptive_verification = None
+    runner.dcp_size = 1
+    runner.input_buffers = SimpleNamespace(use_upstream_inputs=False)
+    runner.req_states = SimpleNamespace(num_computed_tokens=SimpleNamespace(gpu=torch.tensor([117])))
+    tables = (torch.tensor([[3]]), torch.tensor([[7, 9]]))
+    runner.block_tables = SimpleNamespace(
+        gather_block_tables=Mock(return_value=tables), slot_mappings=torch.zeros(2, 64, dtype=torch.int32)
+    )
+    group = runner.attn_groups[-1][0]
+    group.layer_names = ["full.attention"]
+    group.get_metadata_builder = lambda index: group.metadata_builders[index]
+    if not use_fa3:
+        group.backend = type("FIA", (), {"get_builder_cls": staticmethod(lambda: type(group.metadata_builders[0]))})
+        monkeypatch.setitem(sys.modules, "vllm_ascend.attention.flash_attention_v3", None)
+
+    namespace = runner._init_leagle_target_input_graph.__globals__
+    namespace.update(
+        ModelCudaGraphManager=graph,
+        ModelAclGraphManager=graph,
+        AscendAttentionBackend=group.backend,
+        AscendInputBatch=SimpleNamespace,
+        CUDAGraphMode=SimpleNamespace(FULL_DECODE_ONLY=mode),
+        LEagleTargetInputGraph=lambda *args, **kwargs: SimpleNamespace(**kwargs),
+        cast=cast,
+    )
+    runner._enable_leagle_target_device_lengths(use_fa3=use_fa3)
+    runner._init_leagle_target_input_graph()
+    preparation = runner.cudagraph_manager.leagle_target_inputs
+    assert preparation.hybrid
+    assert preparation.mrope_positions is runner.model_state.rope_state.positions
+    assert preparation.fa3_builders == (
+        (("full.attention", group.metadata_builders[0]),) if use_fa3 and max_reqs == 1 else ()
+    )
+    batch = SimpleNamespace(
+        leagle_target_inputs_in_graph=True,
+        num_reqs_after_padding=max_reqs,
+        num_tokens_after_padding=8 * max_reqs,
+        idx_mapping=torch.tensor([0]),
+    )
+    rows, slots = runner.prepare_attn(batch)
+    runner.block_tables.gather_block_tables.assert_called_once_with(
+        batch.idx_mapping, num_reqs_padded=max_reqs, num_computed_tokens=runner.req_states.num_computed_tokens.gpu
+    )
+    assert rows is tables
+    assert slots.data_ptr() == runner.block_tables.slot_mappings.data_ptr()
+    assert slots.shape == (2, 8 * max_reqs)
 
 
 @pytest.mark.parametrize("fixture_name", ["fa3_runner", "leagle_fa3_runner"])

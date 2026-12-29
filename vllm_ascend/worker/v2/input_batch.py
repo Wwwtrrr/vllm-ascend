@@ -99,6 +99,7 @@ class AscendInputBatch(InputBatch):
     attn_state: AscendAttentionState | None = None
     is_dummy: bool = False
     leagle_target_inputs_in_graph: bool = False
+    leagle_fa3_scheduler_in_graph: bool = False
 
     @classmethod
     def make_dummy(

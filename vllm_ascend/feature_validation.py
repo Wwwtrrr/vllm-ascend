@@ -294,28 +294,39 @@ def _validate_finegrained_tp_config(vllm_config: VllmConfig, ascend_config: Asce
 
 def _validate_leagle_target_device_fa3(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:
     requested = ascend_config.leagle_target_device_fa3
+    if requested is None and not ascend_config.leagle_target_input_full_graph:
+        return
+    target = vllm_config.model_config
+    hybrid = getattr(target, "architecture", None) == "Qwen3_5MoeForConditionalGeneration"
+    if hybrid and ascend_config.leagle_target_input_full_graph:
+        if vllm_config.scheduler_config.async_scheduling:
+            raise ValueError("Hybrid LEAGLE target input capture requires async_scheduling=False.")
+        if vllm_config.cache_config.enable_prefix_caching:
+            raise ValueError("Hybrid LEAGLE target input capture requires enable_prefix_caching=False.")
+        if (
+            vllm_config.parallel_config.use_ubatching
+            or ascend_config.xlite_graph_config.enabled
+            or ascend_config.kvpp_config.size != 1
+        ):
+            raise ValueError("Hybrid LEAGLE target input capture requires standard graphs without ubatching or KVPP.")
     if requested is None:
         return
 
     option = "additional_config.leagle_target_device_fa3"
     spec = vllm_config.speculative_config
-    target = vllm_config.model_config
     if spec is None or spec.method != "leagle" or target is None or target.architecture not in LEAGLE_FA3_TARGETS:
         raise ValueError(f"{option} requires LEAGLE speculation with one of {sorted(LEAGLE_FA3_TARGETS)}.")
     if not requested:
         return
     compilation = vllm_config.compilation_config
-    if target.architecture == "Qwen3_5MoeForConditionalGeneration":
+    if hybrid:
         from vllm.config.compilation import CUDAGraphMode
 
         if not getattr(target.multimodal_config, "language_model_only", False):
             raise ValueError(f"{option} requires language_model_only=True for hybrid Qwen targets.")
         if compilation.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY:
             raise ValueError(f"{option} requires cudagraph_mode=FULL_DECODE_ONLY for hybrid Qwen targets.")
-        # Gated DeltaNet still needs its recurrent state metadata before graph replay.
-        if ascend_config.leagle_target_input_full_graph:
-            raise ValueError(f"{option} requires leagle_target_input_full_graph=False for hybrid Qwen targets.")
-    if ascend_config.leagle_target_input_full_graph and vllm_config.scheduler_config.max_num_seqs != 1:
+    if not hybrid and ascend_config.leagle_target_input_full_graph and vllm_config.scheduler_config.max_num_seqs != 1:
         # Native FA3 captures the active request count as a host scalar.
         raise ValueError(f"{option} with leagle_target_input_full_graph requires max_num_seqs=1.")
 
@@ -364,8 +375,19 @@ def _validate_leagle_target_device_fa3(vllm_config: VllmConfig, ascend_config: A
         or (ascend_config.rl_config.enabled and ascend_config.rl_config.enable_training_consistency)
     ):
         raise ValueError(f"{option} requires standard attention backend selection.")
-    if cache.user_specified_block_size and cache.block_size != 128:
-        raise ValueError(f"{option} requires block_size=128.")
+    if hybrid and cache.num_gpu_blocks is not None:
+        # EngineCore validates again after KV planning. A GDN-aligned page
+        # can span several FA3 blocks, and the global minimum may be set by
+        # another cache group. The runner checks the actual FA3 kernel size.
+        page_size = cache.effective_attention_block_size
+        if page_size is None:
+            page_size = cache.block_size
+        if page_size <= 0 or page_size % 128:
+            raise ValueError(
+                f"{option} requires an attention page size that is a positive multiple of 128, got {page_size}."
+            )
+    elif cache.user_specified_block_size and cache.block_size != 128:
+        raise ValueError(f"{option} requires block_size=128, got {cache.block_size}.")
 
     try:
         # Older wheels read long-KV FlashDecode lengths on the host during capture.

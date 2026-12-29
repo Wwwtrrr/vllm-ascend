@@ -58,6 +58,8 @@ def _prepare_leagle_target_tokens(
     DRAFT_STRIDE: tl.constexpr,
     LOGITS_TILE: tl.constexpr,
     POSITION_TILE: tl.constexpr,
+    HYBRID: tl.constexpr,
+    MROPE_STRIDE: tl.constexpr,
 ):
     row = tl.program_id(0)
     num_reqs = tl.load(request_count).to(tl.int32)
@@ -67,12 +69,17 @@ def _prepare_leagle_target_tokens(
     query_start = tl.load(query_offsets + row)
     if row == num_reqs:
         lanes = tl.arange(0, POSITION_TILE)
-        for start in tl.range(num_reqs, MAX_REQUESTS, POSITION_TILE):
-            req = start + lanes
-            tl.store(seq_lens + req, 0, mask=req < MAX_REQUESTS)
+        if not HYBRID:
+            for start in tl.range(num_reqs, MAX_REQUESTS, POSITION_TILE):
+                req = start + lanes
+                tl.store(seq_lens + req, 0, mask=req < MAX_REQUESTS)
         for start in tl.range(query_start, NUM_TOKENS, POSITION_TILE):
             token = start + lanes
-            tl.store(positions + token, 0, mask=token < NUM_TOKENS)
+            if MROPE_STRIDE > 0:
+                for axis in tl.static_range(3):
+                    tl.store(positions + axis * MROPE_STRIDE + token, 0, mask=token < NUM_TOKENS)
+            elif not HYBRID:
+                tl.store(positions + token, 0, mask=token < NUM_TOKENS)
             tl.store(input_ids + token, 0, mask=token < NUM_TOKENS)
         return
 
@@ -81,10 +88,21 @@ def _prepare_leagle_target_tokens(
     computed = tl.load(computed_tokens + request)
     query_end = tl.load(query_offsets + row + 1)
     seq_len = computed + query_end - query_start
-    tl.store(seq_lens + row, seq_len)
-    for start in tl.range(query_start, query_end, POSITION_TILE):
-        token = start + tl.arange(0, POSITION_TILE)
-        tl.store(positions + token, computed + token - query_start, mask=token < query_end)
+    # GDN already consumed the scalar positions and lengths before replay.
+    # Text-only Qwen has zero M-RoPE delta and identical positions on all axes.
+    if not HYBRID:
+        tl.store(seq_lens + row, seq_len)
+    if MROPE_STRIDE > 0:
+        for start in tl.range(query_start, query_end, POSITION_TILE):
+            token = start + tl.arange(0, POSITION_TILE)
+            for axis in tl.static_range(3):
+                tl.store(
+                    positions + axis * MROPE_STRIDE + token, computed + token - query_start, mask=token < query_end
+                )
+    elif not HYBRID:
+        for start in tl.range(query_start, query_end, POSITION_TILE):
+            token = start + tl.arange(0, POSITION_TILE)
+            tl.store(positions + token, computed + token - query_start, mask=token < query_end)
 
     logits_start = tl.load(logits_offsets + row)
     logits_end = tl.load(logits_offsets + row + 1)
@@ -107,7 +125,7 @@ def _prepare_leagle_target_tokens(
 
 
 class LEagleTargetInputGraph:
-    """Prepare dense target inputs in persistent graph buffers."""
+    """Prepare target inputs in persistent graph buffers."""
 
     def __init__(
         self,
@@ -116,11 +134,15 @@ class LEagleTargetInputGraph:
         req_states: RequestState | None = None,
         *,
         fa3_builders: tuple[tuple[str, "AscendFlashAttentionMetadataBuilder"], ...] = (),
+        hybrid: bool = False,
+        mrope_positions: torch.Tensor | None = None,
     ) -> None:
         self.block_tables = block_tables
         self.input_buffers = input_buffers
         self.req_states = req_states
         self.fa3_builders = fa3_builders
+        self.hybrid = hybrid
+        self.mrope_positions = mrope_positions
         max_reqs = block_tables.max_num_reqs
         self.request_metadata = torch.full(
             (1 + max_reqs * (2 if req_states is not None else 1),),
@@ -137,6 +159,10 @@ class LEagleTargetInputGraph:
             self.expanded_local_pos = self.cu_num_logits.new_empty(self.logits_indices.shape)
             self.no_draft_local_pos = torch.zeros(max_reqs, dtype=torch.int32, device=block_tables.device)
 
+        # Hybrid groups retain their original, independently sized tables.
+        # GDN state selection and FA3 page splitting both precede replay.
+        if hybrid:
+            return
         self.source = block_tables.block_tables[0].gpu
         # FIA may append one synthetic request at replay. Keep its row in the
         # same allocation so FIA never has to copy live rows before replay.
@@ -185,7 +211,7 @@ class LEagleTargetInputGraph:
                 req_states.last_sampled_tokens,
                 req_states.draft_tokens,
                 self.input_buffers.input_ids,
-                self.input_buffers.positions,
+                self.mrope_positions if self.mrope_positions is not None else self.input_buffers.positions,
                 self.input_buffers.seq_lens,
                 self.logits_indices,
                 self.expanded_idx_mapping,
@@ -195,14 +221,17 @@ class LEagleTargetInputGraph:
                 DRAFT_STRIDE=req_states.draft_tokens.stride(0),
                 LOGITS_TILE=triton.next_power_of_2(req_states.draft_tokens.shape[1] + 1),
                 POSITION_TILE=256,
+                HYBRID=self.hybrid,
+                MROPE_STRIDE=self.mrope_positions.stride(0) if self.mrope_positions is not None else 0,
             )
-        row_width = self.output.shape[1]
-        tile_size = 256
-        # Copy the source rows without capturing the rotating host-visible block
-        # count pointer. FIA uses the existing sequence lengths to bound reads.
-        _gather_leagle_target_block_rows[(desc.num_reqs + 1, triton.cdiv(row_width, tile_size))](
-            self.request_count, self.idx_mapping, self.source, self.output, row_width, tile_size
-        )
+        if not self.hybrid:
+            row_width = self.output.shape[1]
+            tile_size = 256
+            # Copy the source rows without capturing the rotating host-visible block
+            # count pointer. FIA uses the existing sequence lengths to bound reads.
+            _gather_leagle_target_block_rows[(desc.num_reqs + 1, triton.cdiv(row_width, tile_size))](
+                self.request_count, self.idx_mapping, self.source, self.output, row_width, tile_size
+            )
         self.block_tables.compute_slot_mappings(
             self.idx_mapping[: desc.num_reqs],
             self.input_buffers.query_start_loc,

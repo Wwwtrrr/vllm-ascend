@@ -582,38 +582,32 @@ def test_hybrid_leagle_fa3_default_page_before_model_load(requested):
     assert config.cache_config.block_size == (128 if requested else original)
     assert not config.cache_config.user_specified_block_size
 
+    # The scheduler's minimum group size can be smaller than the FA3 kernel block.
+    config.cache_config.num_gpu_blocks = 512
+    config.cache_config.block_size = 32
+    config.cache_config.effective_attention_block_size = 256
+    platform._setup_worker_and_scheduler(config, ascend)
+    assert config.cache_config.block_size == 32
 
-@pytest.mark.parametrize(
-    "architecture,mode,requested,text_only,merge_inputs,block_size,error",
-    [
-        (_HYBRID_QWEN, CUDAGraphMode.FULL_DECODE_ONLY, True, True, False, 128, None),
-        (_HYBRID_QWEN, CUDAGraphMode.FULL_DECODE_ONLY, True, True, False, None, None),
-        (_HYBRID_QWEN, CUDAGraphMode.FULL_DECODE_ONLY, True, True, False, 64, "block_size=128"),
-        (_HYBRID_QWEN, CUDAGraphMode.FULL_DECODE_ONLY, True, False, False, 128, "language_model_only"),
-        (_HYBRID_QWEN, CUDAGraphMode.FULL, True, True, False, 128, "FULL_DECODE_ONLY"),
-        (_HYBRID_QWEN, CUDAGraphMode.FULL_DECODE_ONLY, True, True, True, 128, "input_full_graph=False"),
-        (_HYBRID_QWEN, CUDAGraphMode.NONE, False, True, False, 128, None),
-        ("Qwen3ForCausalLM", CUDAGraphMode.FULL, True, True, True, 128, None),
-        ("LlamaForCausalLM", CUDAGraphMode.FULL, True, True, False, 128, "requires LEAGLE"),
-        ("LlamaForCausalLM", CUDAGraphMode.NONE, None, False, False, 128, None),
-    ],
-)
-def test_leagle_target_device_fa3_config(architecture, mode, requested, text_only, merge_inputs, block_size, error):
+
+@pytest.fixture
+def leagle_fa3_config():
     config = TestNPUPlatform.mock_vllm_config()
-    config.model_config.architecture = architecture
-    config.model_config.enforce_eager = mode == CUDAGraphMode.NONE
-    config.model_config.multimodal_config = SimpleNamespace(language_model_only=text_only)
+    config.model_config.architecture = _HYBRID_QWEN
+    config.model_config.enforce_eager = False
+    config.model_config.multimodal_config = SimpleNamespace(language_model_only=True)
     config.speculative_config = SimpleNamespace(method="leagle", enable_adaptive_verification=False)
-    config.compilation_config.cudagraph_mode = mode
+    config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
     config.compilation_config.use_breakable_cudagraph = False
     config.parallel_config.use_ubatching = False
     config.parallel_config.tensor_parallel_size = 2
     config.scheduler_config.max_num_seqs = 1
+    config.scheduler_config.async_scheduling = False
     config.attention_config = AttentionConfig()
-    config.cache_config = CacheConfig(block_size=block_size)
+    config.cache_config = CacheConfig(block_size=128, enable_prefix_caching=False)
     ascend = TestNPUPlatform.mock_vllm_ascend_config()
-    ascend.leagle_target_device_fa3 = requested
-    ascend.leagle_target_input_full_graph = merge_inputs
+    ascend.leagle_target_device_fa3 = True
+    ascend.leagle_target_input_full_graph = False
     ascend.sparse_kv_offload_config.enabled = False
     ascend.rl_config.enabled = False
     with (
@@ -623,8 +617,76 @@ def test_leagle_target_device_fa3_config(architecture, mode, requested, text_onl
         ),
         patch("importlib.metadata.version", return_value="0.5.1.post1"),
         patch("importlib.util.find_spec", return_value=object()),
-        pytest.raises(ValueError, match=error) if error else nullcontext(),
     ):
+        yield config, ascend
+
+
+@pytest.mark.parametrize(
+    "architecture,mode,requested,text_only,merge_inputs,block_size,error",
+    [
+        (_HYBRID_QWEN, CUDAGraphMode.FULL_DECODE_ONLY, True, True, False, 128, None),
+        (_HYBRID_QWEN, CUDAGraphMode.FULL_DECODE_ONLY, True, True, False, None, None),
+        (_HYBRID_QWEN, CUDAGraphMode.FULL_DECODE_ONLY, True, True, False, 64, "block_size=128"),
+        (_HYBRID_QWEN, CUDAGraphMode.FULL_DECODE_ONLY, True, True, False, 256, "block_size=128"),
+        (_HYBRID_QWEN, CUDAGraphMode.FULL_DECODE_ONLY, True, False, False, 128, "language_model_only"),
+        (_HYBRID_QWEN, CUDAGraphMode.FULL, True, True, False, 128, "FULL_DECODE_ONLY"),
+        (_HYBRID_QWEN, CUDAGraphMode.FULL_DECODE_ONLY, True, True, True, 128, None),
+        (_HYBRID_QWEN, CUDAGraphMode.FULL_DECODE_ONLY, False, True, True, 128, None),
+        (_HYBRID_QWEN, CUDAGraphMode.FULL_DECODE_ONLY, None, True, True, 128, None),
+        (_HYBRID_QWEN, CUDAGraphMode.NONE, False, True, False, 128, None),
+        ("Qwen3ForCausalLM", CUDAGraphMode.FULL, True, True, True, 128, None),
+        ("LlamaForCausalLM", CUDAGraphMode.FULL, True, True, False, 128, "requires LEAGLE"),
+        ("LlamaForCausalLM", CUDAGraphMode.NONE, None, False, False, 128, None),
+    ],
+)
+def test_leagle_target_device_fa3_config(
+    leagle_fa3_config, architecture, mode, requested, text_only, merge_inputs, block_size, error
+):
+    config, ascend = leagle_fa3_config
+    config.model_config.architecture = architecture
+    config.model_config.enforce_eager = mode == CUDAGraphMode.NONE
+    config.model_config.multimodal_config.language_model_only = text_only
+    config.compilation_config.cudagraph_mode = mode
+    config.cache_config = CacheConfig(block_size=block_size, enable_prefix_caching=False)
+    ascend.leagle_target_device_fa3 = requested
+    ascend.leagle_target_input_full_graph = merge_inputs
+    with pytest.raises(ValueError, match=error) if error else nullcontext():
+        _validate_leagle_target_device_fa3(config, ascend)
+
+
+@pytest.mark.parametrize(
+    "group_min,attention_page,valid",
+    [(256, 256, True), (32, 384, True), (512, None, True), (128, 192, False), (192, None, False), (256, 0, False)],
+)
+def test_hybrid_leagle_fa3_revalidation_after_kv_planning(leagle_fa3_config, group_min, attention_page, valid):
+    config, ascend = leagle_fa3_config
+    _validate_leagle_target_device_fa3(config, ascend)
+
+    # EngineCore writes the resolved sizes before the handshake revalidates the config.
+    cache = config.cache_config
+    assert cache.user_specified_block_size
+    cache.num_gpu_blocks = 512
+    cache.block_size = group_min
+    cache.effective_attention_block_size = attention_page
+    with nullcontext() if valid else pytest.raises(ValueError, match="multiple of 128"):
+        _validate_leagle_target_device_fa3(config, ascend)
+    assert cache.block_size == group_min
+    assert cache.effective_attention_block_size == attention_page
+
+
+@pytest.mark.parametrize("fa3", [True, False])
+@pytest.mark.parametrize("case", ["async_scheduling", "enable_prefix_caching", "ubatching", "KVPP"])
+def test_leagle_hybrid_graph_rejects_incompatible_runtime(fa3, case):
+    config = TestNPUPlatform.mock_vllm_config()
+    config.model_config.architecture = _HYBRID_QWEN
+    config.scheduler_config.async_scheduling = case == "async_scheduling"
+    config.cache_config = CacheConfig(enable_prefix_caching=case == "enable_prefix_caching")
+    config.parallel_config.use_ubatching = case == "ubatching"
+    ascend = TestNPUPlatform.mock_vllm_ascend_config()
+    ascend.leagle_target_device_fa3 = fa3
+    ascend.leagle_target_input_full_graph = True
+    ascend.kvpp_config = KVPPConfig(size=2 if case == "KVPP" else 1)
+    with pytest.raises(ValueError, match=case):
         _validate_leagle_target_device_fa3(config, ascend)
 
 

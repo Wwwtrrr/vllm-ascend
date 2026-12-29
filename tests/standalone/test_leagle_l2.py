@@ -123,7 +123,7 @@ def test_eager_and_unsupported_buckets_keep_reference(policy):
         assert runner.rollout_forward(9, 256) == (9, 256)
 
 
-def test_tensor_parallel_falls_back_before_loading_kernel(policy):
+def test_incomplete_tensor_parallel_state_falls_back_before_loading_kernel(policy):
     state = SimpleNamespace(model=SimpleNamespace(tp=SimpleNamespace(size=2), quantized_lm_head=None))
     assert policy.maybe_enable_l2(state) is state
 
@@ -181,6 +181,89 @@ def _draft_state(policy, rank, steps, *, rerank=False, quantized=True, vocab=151
     )
     options = SimpleNamespace(reuse_context_kv=True, static_draft_kv=True, fused_projections=True)
     return SimpleNamespace(model=model, options=options, tokens=steps, prefix_kv=(), batch_buckets=(1, 2, 3)), head
+
+
+def _local_draft(policy, tp=2, heads=8, kv_heads=1, dim=256):
+    state, _ = _draft_state(policy, None, 15, vocab=248320)
+    model = state.model
+    model.tp = SimpleNamespace(size=tp, rank=tp - 1)
+    model.input_fc.out_features = 2048
+    model.input_fc.weight.shape = (2048, 4096)
+    attn = model.layers[0].self_attn
+    attn.num_heads, attn.num_kv_heads, attn.head_dim = heads, kv_heads, dim
+    attn._qkv_weight.shape = ((heads + 2 * kv_heads) * dim, 2048)
+    attn.o_proj.weight.shape = (2048, heads * dim)
+    attn.o_proj.bias = None
+    return state, attn
+
+
+@pytest.mark.parametrize(
+    "tp,heads,kv_heads,dim",
+    [(1, 16, 2, 256), (2, 8, 1, 256), (4, 4, 1, 256), (2, 8, 4, 128)],
+)
+def test_attention_uses_local_qkv_and_replicated_kv_shapes(policy, tp, heads, kv_heads, dim):
+    state, attn = _local_draft(policy, tp, heads, kv_heads, dim)
+    assert policy._eligible_head(state) is None
+    weights = policy._local_attention_weights(state)
+    assert len(weights) == 1
+    assert weights[0]["qkv"] is attn._qkv_weight
+    assert weights[0]["out"] is attn.o_proj.weight
+    attn._qkv_weight.shape = ((heads + 2 * kv_heads) * dim * 2, 2048)
+    assert not policy._local_attention_weights(state)
+
+
+def test_local_attention_rejects_unsafe_or_unfused_shards(policy):
+    state, _ = _local_draft(policy, heads=3, dim=128)  # out K has an incomplete tile
+    assert not policy._local_attention_weights(state)
+    state, attn = _local_draft(policy)
+    state.options.fused_projections = False
+    assert not policy._local_attention_weights(state)
+    state.options.fused_projections = True
+    attn.o_proj.bias = object()
+    assert not policy._local_attention_weights(state)
+    attn.o_proj.bias = None
+    attn._qkv_weight.dtype = torch.float16
+    assert not policy._local_attention_weights(state)
+    attn._qkv_weight.dtype = torch.bfloat16
+    attn.o_proj.weight.device = SimpleNamespace(type="npu", index=1)
+    assert not policy._local_attention_weights(state)
+
+
+def test_local_streaming_intersects_layer_checks_and_preserves_collectives(policy, monkeypatch):
+    # Exercise the real mode with CPU stand-ins for two physical rank-local layers.
+    weights = tuple({key: torch.eye(4, dtype=torch.bfloat16) for key in ("qkv", "out")} for _ in range(2))
+    trace = []
+
+    def run(proj, x, bypass):
+        assert bypass and not proj.indices
+        trace.append("linear")
+        y = F.linear(x, proj.original)
+        return y + 1 if proj.original is weights[1]["out"] and x.shape[0] == 2 else y
+
+    def rollout(batch, capacity):
+        x = torch.ones((batch, 1, 4), dtype=torch.bfloat16)
+        for pair in weights:
+            x = F.linear(x, pair["qkv"])
+            x = F.linear(x, pair["out"])
+            trace.append("sum")
+            x = x * 2
+        return x
+
+    monkeypatch.setattr(policy._Projection, "run", run)
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(current_device=lambda: None), raising=False)
+    ops = SimpleNamespace(npu_format_cast=lambda w, fmt: w.clone(), get_npu_format=lambda w: 29 if w.ndim == 2 else 2)
+    state = SimpleNamespace(model=SimpleNamespace(tp=SimpleNamespace(size=2, rank=1)), rollout_forward=rollout)
+    runner = policy._prepare_local_attention(
+        state, weights, None, ops, policy._DeviceProfile(20, 192 * policy._MIB, True), (1, 2), torch.Generator()
+    )
+    assert runner.packed_batches == {1}
+    with torch.inference_mode():
+        trace.clear()
+        assert torch.all(runner.rollout_forward(1, 128) == 4)
+        assert trace == ["linear", "linear", "sum"] * 2
+        trace.clear()
+        assert torch.all(runner.rollout_forward(2, 128) == 4)
+        assert trace == ["sum"] * 2
 
 
 @pytest.mark.parametrize(
@@ -463,7 +546,7 @@ def test_native_head_requires_repeatable_replay_margin(policy):
 
 def test_unselected_batch_uses_original_projection(policy):
     original = SimpleNamespace(rollout_forward=lambda b, c: (b, c))
-    runner = policy._HeadExecution(original, None, None, (3, 5))
+    runner = policy._FixedExecution(original, {}, None, (3, 5))
     assert runner.rollout_forward(3, 200) == (3, 200)
     with torch.inference_mode():
         assert runner.rollout_forward(4, 200) == (4, 200)

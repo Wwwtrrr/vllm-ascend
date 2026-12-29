@@ -778,8 +778,7 @@ class AscendModelState(DefaultModelState):
             defer_fa3_scheduler=(
                 cudagraph_mode == CUDAGraphMode.FULL
                 and not for_capture
-                and getattr(input_batch, "leagle_target_inputs_in_graph", False)
-                and get_ascend_config().leagle_target_device_fa3 is True
+                and getattr(input_batch, "leagle_fa3_scheduler_in_graph", False)
             ),
             model_specific_attn_metadata=self.with_idle_dp_attn_metadata(model_specific_attn_metadata),
             req_ids_tensor=offload_req_ids.gpu[:num_reqs] if offload_req_ids is not None else None,

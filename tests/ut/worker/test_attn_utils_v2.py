@@ -2695,6 +2695,34 @@ def test_v41_capture_keeps_compressed_indexer_branches(monkeypatch, capture, ful
     assert builder.extra_kwargs["full_graph_mode"] is (capture or full_graph)
 
 
+def test_leagle_hybrid_only_defers_fa3_scheduler(monkeypatch):
+    class GDNBuilder(_PrefillStateBuilder):
+        pass
+
+    monkeypatch.setattr(attn_utils, "GDNAttentionMetadataBuilder", GDNBuilder)
+    gdn, fa3 = GDNBuilder(), _PrefillStateBuilder()
+    attn_utils.build_attn_metadata(
+        attn_groups=[[_metadata_test_group(["gdn"], gdn)], [_metadata_test_group(["fa3"], fa3)]],
+        num_reqs=1,
+        num_tokens=8,
+        query_start_loc_gpu=torch.tensor([0, 8], dtype=torch.int32),
+        query_start_loc_cpu=torch.tensor([0, 8], dtype=torch.int32),
+        max_query_len=8,
+        seq_lens=torch.tensor([137], dtype=torch.int32),
+        max_seq_len=256,
+        block_tables=(torch.zeros((1, 1), dtype=torch.int32), torch.zeros((1, 2), dtype=torch.int32)),
+        slot_mappings=torch.zeros((2, 8), dtype=torch.int32),
+        kv_cache_config=_empty_kv_cache_config(2),
+        seq_lens_np=np.array([137], dtype=np.int32),
+        positions=torch.arange(129, 137, dtype=torch.int64),
+        full_graph_mode=True,
+        defer_fa3_scheduler=True,
+    )
+    assert "defer_scheduler_metadata" not in gdn.extra_kwargs
+    assert gdn.extra_kwargs["num_actual_reqs"] == 1
+    assert fa3.extra_kwargs["defer_scheduler_metadata"] is True
+
+
 def test_build_attn_metadata_reuses_explicit_slot_mapping_rows():
     from vllm_ascend.worker.v2.block_table import AscendBlockTables
     from vllm_ascend.worker.v2.model_states.default import AscendModelState

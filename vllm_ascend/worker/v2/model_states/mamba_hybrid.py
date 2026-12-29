@@ -135,6 +135,13 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
     def mamba_prefix_caching(self) -> bool:
         return self.prefix_caching
 
+    def prepare_inputs(self, input_batch, req_states) -> dict[str, Any]:
+        if getattr(input_batch, "leagle_target_inputs_in_graph", False) and self.rope_state is not None:
+            # Text-only LEAGLE writes all three axes into the same buffer as
+            # prepare_dummy_inputs. Avoid capturing rotating UVA prefill data.
+            return {"positions": self.rope_state.get_positions(input_batch.num_tokens_after_padding)}
+        return super().prepare_inputs(input_batch, req_states)
+
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._xlite_graph_enabled = get_ascend_config().xlite_graph_config.enabled
@@ -677,6 +684,11 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
             pcp_context=pcp_context,
             full_graph_mode=cudagraph_mode == CUDAGraphMode.FULL,
             for_cudagraph_capture=for_capture,
+            defer_fa3_scheduler=(
+                cudagraph_mode == CUDAGraphMode.FULL
+                and not for_capture
+                and getattr(input_batch, "leagle_fa3_scheduler_in_graph", False)
+            ),
             common_metadata_callback=(
                 lambda group_id, common: self._decoder_replay_common_metadata.__setitem__(group_id, common)
             )

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Optional weight placement for the single-device LEAGLE draft graph.
+"""Optional weight placement for the LEAGLE draft graph on each TP rank.
 
 The cache hint applies to the weight operand only. Never change F.linear
 globally. The mode is local to the capture thread and inactive on replay.
@@ -123,17 +123,65 @@ def _weights(layer, model):
     }
 
 
+def _uses_fused_draft(state):
+    return (
+        type(state.tokens) is int
+        and state.tokens > 0
+        and state.options.reuse_context_kv
+        and state.options.static_draft_kv
+        and state.options.fused_projections
+    )
+
+
+def _local_attention_weights(state):
+    """Use the physical Q/K/V widths, including replicated KV heads under TP."""
+    model = state.model
+    if not model.layers or not _uses_fused_draft(state):
+        return ()
+    width = model.input_fc.out_features
+    if model.tp.size == 1 and width == _SHAPES["input"][0]:
+        # Keep eligibility and fallback of the dedicated single-rank policy.
+        return ()
+    device = model.input_fc.weight.device
+    if device.type != "npu" or width <= 0:
+        return ()
+    weights = []
+    for layer in model.layers:
+        attn = layer.self_attn
+        heads, kv_heads, dim = attn.num_heads, attn.num_kv_heads, attn.head_dim
+        if min(heads, kv_heads, dim) < 1 or heads % kv_heads:
+            return ()
+        if attn._qkv_bias is not None or attn.o_proj.bias is not None:
+            return ()
+        pair = {"qkv": attn._qkv_weight, "out": attn.o_proj.weight}
+        shapes = {"qkv": ((heads + 2 * kv_heads) * dim, width), "out": (width, heads * dim)}
+        for name, weight in pair.items():
+            n, k = shapes[name]
+            # The AscendC kernel splits the NZ weight in 16-column blocks
+            # and accumulates complete 256-element K tiles.
+            if (
+                n % 16
+                or k % 256
+                or n * k >= 2**31
+                or weight is None
+                or weight.shape != (n, k)
+                or weight.device != device
+                or weight.dtype != torch.bfloat16
+                or not weight.is_contiguous()
+                or weight.storage_offset()
+            ):
+                return ()
+        weights.append(pair)
+    return tuple(weights)
+
+
 def _eligible_head(state):
     """Identify the active scorer without coupling its rank to decoder tiling."""
     model = state.model
     if (
         model.tp.size != 1
         or len(model.layers) != 1
-        or type(state.tokens) is not int
-        or state.tokens < 1
-        or not state.options.reuse_context_kv
-        or not state.options.static_draft_kv
-        or not state.options.fused_projections
+        or not _uses_fused_draft(state)
         or model.layers[0].self_attn._qkv_bias is not None
     ):
         return None
@@ -262,10 +310,8 @@ class _Projection:
 
 
 class _DraftLinears(TorchFunctionMode):
-    def __init__(self, projections, extra, batch, ops, *, stream_head=False):
-        stream = (*_ATTENTION_PROJECTIONS, extra)
-        if stream_head:
-            stream = (*stream, "head")
+    def __init__(self, projections, extra, batch, ops, *, stream_head=False, stream_all=False):
+        stream = projections.keys() if stream_all else (*_ATTENTION_PROJECTIONS, extra, "head" if stream_head else None)
         self.targets = {
             id(p.original): (p, key in stream)
             for key, p in projections.items()
@@ -309,10 +355,13 @@ class _NativePackedHead:
         return F.linear(x, self.packed)
 
 
-class _HeadExecution:
-    def __init__(self, execution, projection, ops, batches):
+class _FixedExecution:
+    """Capture a fixed set of qualified local linears. Collectives stay in the model."""
+
+    def __init__(self, execution, projections, ops, batches, *, stream_all=False):
         self.execution = execution
-        self.head_projection = projection
+        self.projections = projections
+        self.stream_all = stream_all
         self.ops = ops
         self.packed_batches = frozenset(batches)
 
@@ -322,7 +371,7 @@ class _HeadExecution:
     def rollout_forward(self, batch, capacity):
         if torch.is_grad_enabled() or batch not in self.packed_batches:
             return self.execution.rollout_forward(batch, capacity)
-        with _DraftLinears({"head": self.head_projection}, None, batch, self.ops):
+        with _DraftLinears(self.projections, None, batch, self.ops, stream_all=self.stream_all):
             return self.execution.rollout_forward(batch, capacity)
 
 
@@ -420,7 +469,7 @@ def maybe_pack_native_head(execution):
     _LOG.info("LEAGLE native BF16 head shape=%s, checked=%s, selected NZ=%s", tuple(weight.shape), buckets, selected)
     if not selected:
         return execution
-    return _HeadExecution(execution, _NativePackedHead(weight, packed), torch_npu, selected)
+    return _FixedExecution(execution, {"head": _NativePackedHead(weight, packed)}, torch_npu, selected)
 
 
 def _fixed_bytes(sizes, head):
@@ -526,6 +575,42 @@ def _validated_batches(projections, ops, profile, batches, gen):
     return tuple(b for b in batches if b in valid)
 
 
+def _prepare_local_attention(execution, weights, launch, ops, profile, batches, gen):
+    # The MLP accumulation schedule and vocabulary budget of the single-rank
+    # policy do not apply to shards. Stream only attention weights, with no
+    # K permutation. Row-parallel reductions stay outside the intercepted op.
+    profile = profile._replace(pack_cached_weights=False)
+    projections = {}
+    for layer, pair in enumerate(weights):
+        local = {name: _Projection(name, w, launch, ops, profile, batches) for name, w in pair.items()}
+        for p in local.values():
+            if (
+                p.bypass.shape != p.original.shape
+                or p.bypass.device != p.original.device
+                or p.bypass.dtype != p.original.dtype
+                or p.bypass.storage_offset()
+            ):
+                return execution
+        # Require exact equality for multiple inputs on every physical layer.
+        for _ in range(3):
+            batches = _validated_batches(local, ops, profile, batches, gen)
+            if not batches:
+                _LOG.info("LEAGLE L2 local attention did not qualify any draft batch. Keeping native projections.")
+                return execution
+        projections.update({(layer, key): p for key, p in local.items()})
+    tp = execution.model.tp
+    _LOG.info(
+        "LEAGLE L2 local attention enabled on TP rank %d/%d (layers=%d, first QKV=%s, out=%s, batches=%s, native MLP)",
+        tp.rank,
+        tp.size,
+        len(weights),
+        tuple(weights[0]["qkv"].shape),
+        tuple(weights[0]["out"].shape),
+        batches,
+    )
+    return _FixedExecution(execution, projections, ops, batches, stream_all=True)
+
+
 @torch.inference_mode()
 def maybe_enable_l2(execution, *, pack_head=False):
     """Build the opt-in profile before capture and preserve native fallback."""
@@ -538,14 +623,18 @@ def maybe_enable_l2(execution, *, pack_head=False):
 
 def _prepare_l2(execution, pack_head):
     head = _eligible_head(execution)
-    if head is None:
+    model = execution.model
+    if head is not None:
+        weights = (_weights(model.layers[0], model),)
+    elif not (weights := _local_attention_weights(execution)):
         _LOG.info("LEAGLE L2 uses native projections for this draft configuration")
         return execution
     import torch_npu
 
-    model = execution.model
-    device = head.weight.device
-    if torch.npu.current_device() != device.index or _format_id(torch_npu, head.weight) != head.format_id:
+    device = weights[0]["qkv"].device
+    if torch.npu.current_device() != device.index or (
+        head is not None and _format_id(torch_npu, head.weight) != head.format_id
+    ):
         _LOG.info("LEAGLE L2 uses native projections when the active device or scoring head layout differs")
         return execution
     try:
@@ -562,8 +651,7 @@ def _prepare_l2(execution, pack_head):
     if not _LIBRARY.is_file():
         _LOG.warning("LEAGLE L2 kernel unavailable. Build csrc/leagle_l2/build.sh or disable VLLM_ASCEND_LEAGLE_L2.")
         return execution
-    weights = _weights(model.layers[0], model)
-    if any(_format_id(torch_npu, w) != _ND for w in weights.values()):
+    if any(_format_id(torch_npu, w) != _ND for pair in weights for w in pair.values()):
         return execution
     try:
         launch = ctypes.CDLL(str(_LIBRARY)).launch_leagle_l2
@@ -575,13 +663,15 @@ def _prepare_l2(execution, pack_head):
     batches = tuple(b for b in execution.batch_buckets if b in _ROWS)
     if not batches:
         return execution
-    sizes = {k: w.nbytes for k, w in weights.items()}
+    gen = torch.Generator(device="cpu").manual_seed(17)
+    if head is None:
+        return _prepare_local_attention(execution, weights, launch, torch_npu, profile, batches, gen)
+    sizes = {k: w.nbytes for k, w in weights[0].items()}
     min_excess = _fixed_bytes(sizes, head) + _RESERVE - profile.l2_bytes
     projections = {
-        k: _Projection(k, w, launch, torch_npu, profile, batches, min_excess=min_excess) for k, w in weights.items()
+        k: _Projection(k, w, launch, torch_npu, profile, batches, min_excess=min_excess) for k, w in weights[0].items()
     }
     # CANN can choose different K orders as its tiling changes.
-    gen = torch.Generator(device="cpu").manual_seed(17)
     batches = _validated_batches(projections, torch_npu, profile, batches, gen)
     if not batches:
         _LOG.info("LEAGLE L2 did not qualify any draft batch. Keeping native projections.")

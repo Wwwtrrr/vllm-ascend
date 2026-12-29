@@ -674,9 +674,17 @@ class NPUModelRunner(GPUModelRunner):
 
         self.initialize_spec_cpu_length_sync()
         self._leagle_target_device_lengths = False
+        self._leagle_use_scheduler_lengths = False
         if getattr(self.ascend_config, "leagle_target_device_fa3", None) is True:
             self._enable_leagle_target_device_lengths()
-        self._skip_shared_rope_update = self._leagle_target_device_lengths and self._uses_native_qwen3_rope()
+        elif (
+            self.ascend_config.leagle_target_input_full_graph
+            and self.model_config.architecture == "Qwen3_5MoeForConditionalGeneration"
+        ):
+            self._enable_leagle_target_device_lengths(use_fa3=False)
+        self._skip_shared_rope_update = (self._leagle_target_device_lengths and self._uses_native_qwen3_rope()) or (
+            self._leagle_use_scheduler_lengths and self.model_config.uses_mrope and not self.uses_inputs_embeds
+        )
         if self.ascend_config.leagle_target_input_full_graph:
             self._init_leagle_target_input_graph()
 
@@ -836,10 +844,50 @@ class NPUModelRunner(GPUModelRunner):
                 f"{option} requires synchronous scheduling without adaptive verification, "
                 "PP, CP or KV transfer/offload."
             )
+        attn_groups = [group for groups in self.attn_groups for group in groups]
+        if self.model_config.architecture == "Qwen3_5MoeForConditionalGeneration":
+            # GDN consumes the gathered tables before model replay.
+            if (
+                not self._leagle_use_scheduler_lengths
+                or self.model_state.mamba_prefix_caching
+                or self.uses_inputs_embeds
+                or self.speculative_config.speculator_config.parallel_drafting
+                or self.model_state.num_new_sampled_tokens_per_step != 1
+                or manager.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY
+            ):
+                raise ValueError(
+                    f"{option} requires text-only FULL_DECODE_ONLY, synchronous LEAGLE and no prefix caching."
+                )
+            # The native FA3 scheduler captures the number of active requests
+            # as a host scalar. Variable batches keep their normal update.
+            hybrid_fa3: tuple[tuple[str, AscendFlashAttentionMetadataBuilder], ...] = ()
+            if (
+                self.ascend_config.leagle_target_device_fa3 is True
+                and self.vllm_config.scheduler_config.max_num_seqs == 1
+            ):
+                from vllm_ascend.attention.flash_attention_v3 import AscendFlashAttentionBackend as DeviceFA3Backend
+
+                hybrid_fa3 = tuple(
+                    (group.layer_names[0], cast("AscendFlashAttentionMetadataBuilder", group.get_metadata_builder(0)))
+                    for group in attn_groups
+                    if group.backend is DeviceFA3Backend
+                )
+            rope_state = self.model_state.rope_state
+            if rope_state is not None and (rope_state.num_dims != 3 or not self._skip_shared_rope_update):
+                raise ValueError(f"{option} requires native three-axis M-RoPE on hybrid Qwen.")
+            manager.leagle_target_inputs = LEagleTargetInputGraph(
+                self.block_tables,
+                self.input_buffers,
+                self.req_states,
+                fa3_builders=hybrid_fa3,
+                hybrid=True,
+                mrope_positions=rope_state.positions if rope_state is not None else None,
+            )
+            return
+
         cache_groups = self.kv_cache_config.kv_cache_groups
         layer_specs = _get_layer_kv_cache_specs(self.kv_cache_config)
         use_device_fa3 = self._leagle_target_device_lengths
-        attn_groups = [group for groups in self.attn_groups for group in groups]
         if (
             self.model_config.hf_text_config.model_type != "qwen3"
             or len(cache_groups) != 1
@@ -1373,7 +1421,9 @@ class NPUModelRunner(GPUModelRunner):
                 self.req_states.num_computed_tokens.gpu,
             )
 
-        if token_input_graph is None:
+        # GDN state metadata may consume current lengths before graph replay.
+        prepare_positions_before_replay = token_input_graph is None or token_input_graph.hybrid
+        if prepare_positions_before_replay:
             prepare_pos_seq_lens(
                 idx_mapping,
                 query_start_loc,
@@ -1424,7 +1474,7 @@ class NPUModelRunner(GPUModelRunner):
             # prompt_lens is only used in R-SWA case.
             prompt_lens = self.req_states.prompt_len.gpu[idx_mapping]
 
-        if token_input_graph is None and num_tokens_after_padding > num_tokens:
+        if prepare_positions_before_replay and num_tokens_after_padding > num_tokens:
             self.input_buffers.input_ids[num_tokens:num_tokens_after_padding].zero_()
             self.input_buffers.positions[num_tokens:num_tokens_after_padding].zero_()
         input_batch = AscendInputBatch(
@@ -1467,6 +1517,7 @@ class NPUModelRunner(GPUModelRunner):
             seq_lens_np=self.input_buffers.seq_lens_np,
             attn_state=attn_state,
             leagle_target_inputs_in_graph=target_input_graph is not None,
+            leagle_fa3_scheduler_in_graph=target_input_graph is not None and bool(target_input_graph.fa3_builders),
             **mamba_prefill_checkpoint_fields(scheduler_output, req_ids),
         )
         # vLLM main (#57980) dropped the module-level maybe_partition_pcp_batch
@@ -1474,8 +1525,8 @@ class NPUModelRunner(GPUModelRunner):
         if self.pcp_manager is not None:
             input_batch = self.pcp_manager.partition_batch(input_batch, batch_desc)
 
-        # Native Qwen3 uses its module-local RoPE cache with either target backend.
-        if token_input_graph is None and not getattr(self, "_skip_shared_rope_update", False):
+        # Qwen3 and the native Qwen3.5 M-RoPE kernel read module-local tables.
+        if prepare_positions_before_replay and not getattr(self, "_skip_shared_rope_update", False):
             update_cos_sin(input_batch.positions)
 
         return input_batch
@@ -1498,8 +1549,17 @@ class NPUModelRunner(GPUModelRunner):
             return super().prepare_attn(input_batch)
         # The attention backend binds these addresses before the captured prefix fills them.
         num_reqs = input_batch.num_reqs_after_padding
-        self.block_tables._num_dirty_rows = max(self.block_tables._num_dirty_rows, input_batch.num_reqs)
-        block_tables = tuple(table[:num_reqs] for table in self.block_tables.input_block_tables)
+        if self.cudagraph_manager.leagle_target_inputs.hybrid:
+            # GDN binds recurrent state rows and FA3 may split allocator pages
+            # into 128-token blocks during metadata construction.
+            block_tables = self.block_tables.gather_block_tables(
+                input_batch.idx_mapping,
+                num_reqs_padded=num_reqs,
+                num_computed_tokens=self.req_states.num_computed_tokens.gpu,
+            )
+        else:
+            self.block_tables._num_dirty_rows = max(self.block_tables._num_dirty_rows, input_batch.num_reqs)
+            block_tables = tuple(table[:num_reqs] for table in self.block_tables.input_block_tables)
         slot_mappings = self.block_tables.slot_mappings[:, : input_batch.num_tokens_after_padding]
         return block_tables, slot_mappings
 
@@ -1657,19 +1717,23 @@ class NPUModelRunner(GPUModelRunner):
             for backend in draft_backends
         )
 
-    def _enable_leagle_target_device_lengths(self) -> None:
-        from vllm_ascend.attention.flash_attention_v3 import (
-            AscendFlashAttentionBackend as DeviceFA3Backend,
-        )
-        from vllm_ascend.attention.flash_attention_v3 import AscendFlashAttentionMetadataBuilder
+    def _enable_leagle_target_device_lengths(self, *, use_fa3: bool = True) -> None:
         from vllm_ascend.worker.v2.model_states.default import AscendModelState
         from vllm_ascend.worker.v2.spec_decode.leagle import AscendLEagleSpeculator
 
-        # Validate the actual target groups after backend selection. A hybrid
-        # target must have both FA3 and GDN, possibly in multiple cache groups.
+        # Hybrid targets must have a supported full-attention backend and
+        # GDN, possibly spread across several cache groups.
         hybrid = self.model_config.architecture == "Qwen3_5MoeForConditionalGeneration"
         expected_state: type = AscendModelState
-        builders: dict[type, tuple[type, ...]] = {DeviceFA3Backend: (AscendFlashAttentionMetadataBuilder,)}
+        builders: dict[type, tuple[type, ...]]
+        if use_fa3:
+            from vllm_ascend.attention.flash_attention_v3 import AscendFlashAttentionBackend as DeviceFA3Backend
+            from vllm_ascend.attention.flash_attention_v3 import AscendFlashAttentionMetadataBuilder
+
+            builders = {DeviceFA3Backend: (AscendFlashAttentionMetadataBuilder,)}
+        else:
+            assert hybrid
+            builders = {AscendAttentionBackend: (AscendAttentionBackend.get_builder_cls(),)}
         if hybrid:
             from vllm_ascend.attention.gdn_attn_builder import (
                 AscendGDNAttentionMetadataBuilder,
@@ -1694,23 +1758,37 @@ class NPUModelRunner(GPUModelRunner):
             or bool(self.speculator.attn_groups or self.speculator.draft_attn_layer_names)
             or self.sync_spec_pp_cpu_counts
         ):
+            option = "leagle_target_device_fa3" if use_fa3 else "leagle_target_input_full_graph"
+            backend = "native FA3" if use_fa3 else "standard FIA"
             raise RuntimeError(
-                "additional_config.leagle_target_device_fa3 requires native FA3 for every full-attention group, "
+                f"additional_config.{option} requires {backend} for every full-attention group, "
                 "standard GDN on hybrid targets and the standard LEAGLE draft without paged attention."
             )
         if hybrid:
             # Hybrid cache pages can span several FA3 kernel blocks.
-            if any(
+            if use_fa3 and any(
                 builder.block_size != 128
                 for group in groups
                 if group.backend is DeviceFA3Backend
                 for builder in group.metadata_builders
             ):
                 raise RuntimeError("LEAGLE target FA3 requires 128-token attention kernel blocks.")
-            # Only the full-attention layers use device lengths. GDN metadata
-            # still consumes the CPU snapshot after speculative rejection.
+            # With one synchronous batch, update_requests() has already received
+            # the scheduler's rejection-corrected counts. Async counts can still
+            # be optimistic, so keep the device snapshot for GDN in that case.
             self._leagle_target_device_lengths = False
-            logger.info_once("LEAGLE target FA3 is active for full attention. Keeping GDN and the CPU length snapshot.")
+            self._leagle_use_scheduler_lengths = (
+                self.vllm_config.scheduler_config.async_scheduling is False
+                and self.vllm_config.max_concurrent_batches == 1
+            )
+            if not use_fa3:
+                logger.info_once("LEAGLE hybrid target input capture selected FIA and GDN.")
+            elif self._leagle_use_scheduler_lengths:
+                logger.info_once(
+                    "LEAGLE target FA3 is active for full attention. GDN uses corrected scheduler lengths."
+                )
+            else:
+                logger.info_once("LEAGLE target FA3 is active for full attention. Keeping the GDN CPU length snapshot.")
             return
 
         self._leagle_target_device_lengths = True
@@ -1721,7 +1799,9 @@ class NPUModelRunner(GPUModelRunner):
         if self.sync_spec_pp_cpu_counts:
             return False
 
-        if getattr(self, "_leagle_target_device_lengths", False):
+        if getattr(self, "_leagle_target_device_lengths", False) or getattr(
+            self, "_leagle_use_scheduler_lengths", False
+        ):
             return True
 
         if is_deepseek_v41(self.model_config.hf_config):
@@ -1923,8 +2003,8 @@ class NPUModelRunner(GPUModelRunner):
                 d2h_num_computed_tokens_cpu = self.num_computed_tokens_cpu.numpy()
                 num_computed_tokens_cpu[cached_indices] = d2h_num_computed_tokens_cpu[cached_indices]
 
-        # Without a CPU consumer, retain the upstream optimistic upper bound.
-        # prepare_pos_seq_lens still reads exact rejection-corrected NPU state.
+        # Scheduler counts are exact for synchronous LEAGLE. Device-only
+        # consumers also tolerate an optimistic host upper bound.
         self.input_buffers.seq_lens_np[: len(req_ids)] = (
             num_computed_tokens_cpu[batch_req_state.idx_mapping_np] + batch_req_state.num_scheduled_tokens
         )
@@ -2101,6 +2181,12 @@ def early_num_computed_tokens_copy(model_runner):
     # TODO: delete this context manager and its call site once device-side
     # tiling is integrated and all affected target/draft consumers can use
     # device-resident sequence lengths; the CPU snapshot is then unneeded.
+    if not model_runner.sync_spec_pp_cpu_counts and (
+        getattr(model_runner, "_leagle_target_device_lengths", False)
+        or getattr(model_runner, "_leagle_use_scheduler_lengths", False)
+    ):
+        yield
+        return
     issue_copy = model_runner.speculator is not None or model_runner.sync_spec_pp_cpu_counts
     model_state = model_runner.model_state
     orig_postprocess_state = model_state.postprocess_state

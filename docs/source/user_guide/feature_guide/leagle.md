@@ -222,8 +222,8 @@ per-layer RoPE uses its own cache, so this path skips the runner's shared RoPE
 buffer update. Prompt token loading and FIA's CPU sequence lengths, metadata
 transfers, and replay parameter updates remain outside the graph. Batches
 that use eager or PIECEWISE execution keep their ordinary preparation path.
-Hybrid attention targets, adaptive verification, PP, CP, and KV
-transfer/offload are outside this path's scope.
+For hybrid Qwen3.6, see the [decode-only path](#hybrid-qwen36-targets).
+Adaptive verification, PP, CP, and KV transfer/offload remain unsupported.
 
 The worker logs `LEAGLE target input preparation captured in the FIA FULL target graph.`
 after capturing a supported target graph.
@@ -257,12 +257,29 @@ omit the key to use automatic backend selection.
 ### Hybrid Qwen3.6 targets
 
 On Qwen3.6-35B-A3B (`Qwen3_5MoeForConditionalGeneration`), FA3 reads device
-lengths for full attention. Gated DeltaNet (GDN) keeps its existing backend
-and the CPU length snapshot corrected after draft rejection. The drafter
-keeps its own attention path. Leave `leagle_target_input_full_graph` off.
+lengths for full attention. Gated DeltaNet (GDN) keeps its existing backend.
+With synchronous scheduling and one batch in flight, the scheduler has already
+subtracted rejected draft tokens. GDN reuses these host counts and the runner
+skips the extra device-to-host snapshot and wait. Asynchronous scheduling
+retains the snapshot and requires the target input graph to be off.
+
+Set `leagle_target_input_full_graph=True` for synchronous text-only decode.
+The target graph assembles sampled and draft token IDs, expands logits
+indices, writes the three text M-RoPE axes and computes KV slots. With
+`leagle_target_device_fa3=True` and `max_num_seqs=1`, it also updates FA3
+scheduling metadata. Larger batches keep FA3 scheduling outside the graph
+because the active request count varies. With FIA, the same input graph
+works without the FA3 extension and FIA retains its per-layer updates.
+The runner still prepares scalar positions, sequence lengths, block tables
+and GDN state before replay. For hybrid Qwen with FA3, omit `block_size`
+or set it to `128`. KV planning may combine several 128-token attention
+blocks into a larger page for GDN alignment. Keep the launch setting at
+128 even if the engine reports a larger page.
 
 This example uses two devices, one request and 15 draft tokens. The verification
-graph handles 16 tokens per request. Prefill runs eagerly.
+graph handles 16 tokens per request. For seven draft tokens, use `[8]` and
+`num_speculative_tokens=7`. GDN supports uniform decode graphs. Prefill
+runs eagerly.
 
 ```python
 from vllm import LLM
@@ -282,14 +299,20 @@ llm = LLM(
         "model": "/path/to/matching-leagle-checkpoint",
         "num_speculative_tokens": 15,
     },
-    additional_config={"leagle_target_device_fa3": True},
+    additional_config={
+        "leagle_target_device_fa3": True,
+        "leagle_target_input_full_graph": True,
+    },
 )
 ```
 
-Check the worker log for `LEAGLE target FA3 is active for full attention. Keeping GDN and the CPU length snapshot.`
-An explicit request fails at startup if the worker cannot confirm native FA3
-and standard GDN groups. Use `leagle_target_device_fa3=False` to compare FIA
-on the same prompts and check generated tokens, acceptance length and TPOT.
+For this example, look for `GDN uses corrected scheduler lengths` and
+`LEAGLE hybrid target decode graph captured token assembly and KV slots. FA3 scheduler in graph=True.`
+If FA3 is unavailable, set `leagle_target_device_fa3=False` to use FIA.
+Compare identical prompts and seeds with the input graph off and on. Check
+generated token IDs, acceptance length and TPOT before enabling optional
+draft optimizations. For the draft, see [host dispatch](#experimental-host-dispatch-for-the-drafter)
+and [contiguous KV updates](#experimental-contiguous-kv-updates).
 
 ## Experimental host dispatch for the drafter
 
@@ -317,20 +340,23 @@ device and workload before deployment.
 
 `VLLM_ASCEND_LEAGLE_FLAT_KV=1` enables a separate BF16 optimization for
 the V2 draft graph. Set it before capture. It defaults to off and requires
-the matching vLLM worker and `torch_npu.npu_scatter_nd_update_`.
+context KV reuse, the matching vLLM worker and `torch_npu.npu_scatter_nd_update_`.
 
 The draft cache keeps its existing physical order of request, local KV
 head, position and head dimension. For each accepted position the worker
 computes the corresponding rows of the source and destination, gathers those
 rows, and updates the cache in place. Layers with the same local head count
-share indices. Buffers reserved for padding keep their distinct addresses.
+share indices. When a rank has just one KV head, the destination row is
+`slot * capacity + position` and the worker uses the source row directly.
+This covers both sharded heads (e.g. a two-KV-head draft with TP=2) and
+replicated heads. Buffers reserved for padding keep their distinct addresses.
+
 The worker probes a reordered scatter into scratch memory for each distinct
 head width. It checks the unchanged row as well. A missing operator or failed
 check leaves the reference update in place for all layers. The same applies
-to missing KV storage, incompatible strides or offsets, non-dense formats
-and a single local KV head in every layer. The largest padded bucket retains
-the reference update even if the valid token count is smaller. Other
-buckets share indices only among layers with the same local head count.
+to missing KV storage, incompatible strides or offsets and non-dense formats.
+The largest padded bucket retains the reference update even if the valid
+token count is smaller.
 These checks are independent of the L2 and RoPE options.
 
 This path has been measured on one A3
@@ -414,7 +440,7 @@ and latency evaluation with the actual trained checkpoint before deployment.
 Inference-time decomposition has been removed. Delete the obsolete
 `leagle_candidate_svd_rank` option from existing launch configurations.
 
-## Experimental L2 reuse for single-device draft graphs
+## Experimental L2 reuse for LEAGLE draft graphs
 
 This experiment lets repeated draft steps reuse more of the decoder weights.
 The scoring head uses its native kernels unless the separate head option is enabled.
@@ -430,7 +456,41 @@ export VLLM_ASCEND_LEAGLE_L2=1
 Start a fresh V2 worker with FULL decode graphs and the default fused
 projections, context KV reuse and static draft KV. The decoder uses the
 same single-token projections at every step. Use any positive proposal
-length supported by your checkpoint and engine. Both dense vocabulary
+length supported by your checkpoint and engine. The worker checks the
+actual draft batch buckets from 1 to 8 before capture. Larger batches,
+eager execution and missing kernel builds keep native projections.
+Set the variable to 0 and restart to restore native decoder capture.
+
+### Rank-local attention for Qwen3.6-35B-A3B and TP drafts
+
+For a matching LEAGLE draft with a 2,048-wide decoder, or a draft split
+across TP ranks, each rank can stream its own fused QKV and attention output
+weights past L2. The worker retains native input and MLP projections.
+Token scoring, KV head replication and the TP reductions after attention
+and the MLP are unchanged. The attention option works independently of
+the vocabulary head precision and reranking policy.
+
+The worker reads the draft hidden width `H`, local query head count `Q`,
+local KV head count `V` and head dimension `D` from the loaded draft.
+The two bias-free BF16 weights must be contiguous ND matrices with
+shapes `[(Q + 2*V)*D, H]` and `[H, Q*D]`. For example, TP=2 with
+8 local query heads, one local KV head, D=256 and H=2,048 needs
+`[2560, 2048]` and `[2048, 2048]`. The kernel needs multiples of 16 output
+channels and 256 input channels. Each physical layer gets extra NZ copies
+of both weights. During capture, only contiguous, 16-element-aligned BF16
+activations in ND or NCHW format with one token per request use the kernel.
+
+Before capture, each rank compares the streamed and native BF16 outputs on
+three random inputs per batch bucket for each projection in every physical
+layer. A mismatch keeps that bucket native on that rank. Check each worker
+for `LEAGLE L2 local attention enabled on TP rank` and `batches=(...)`.
+These checks cannot establish equivalence on every input or predict speed.
+Compare generated tokens, acceptance length and throughput on the same
+device and checkpoint with L2 off and on.
+
+### Single-device Qwen3-4B placement
+
+Both dense vocabulary
 heads and direct trained candidate heads support BF16 and W8A8. For a
 candidate head, set `leagle_candidate_rerank=False` and use the checkpoint's
 trained rank, for example 320 or 640. For BF16 scoring, omit both
@@ -440,17 +500,14 @@ The worker checks the active weights against the draft vocabulary and hidden
 width. W8A8 requires dimensions divisible by 32 and uses NZ layout. BF16
 uses ND layout. Decoder L2 alone does not copy the dense vocabulary matrix.
 
-The custom kernel supports one physical draft layer with the Qwen3-4B
+The specialized placement policy supports one physical draft layer with the Qwen3-4B
 projection shapes, including repeated visits to that layer. Its BF16 decoder
 has hidden width 2,560, fused QKV width 6,144, an output projection from
 4,096 to 2,560 and FFN width 9,728. The cache estimate counts shared weights once
 and includes separate draft histories for repeated attention visits.
-Before capture, the worker checks the actual draft batch buckets from 1 to 8.
 A numerical mismatch in a required projection keeps that bucket native.
 Look for `LEAGLE L2 draft projections enabled` and `batches=(...)` at startup.
-Larger buckets, other decoder shapes, multiple devices, reranking, eager
-execution and missing kernel builds retain native decoder projections.
-Setting the variable to 0 and restarting restores native capture.
+Reranking disables this specialized placement policy.
 
 ### Optional single-token Q/K rotation and low-rank head placement
 
@@ -526,7 +583,10 @@ When the runtime exposes an architecture, it must match the dav-2201
 binary. A conflicting architecture takes precedence over the device name.
 Other compatible profiles require a reported Cube core count and L2 size.
 On older runtimes without architecture metadata, only the existing
-910B and measured A3 profiles are considered. The conservative path keeps
+910B and measured A3 profiles are considered.
+
+The following cache budget and MLP placement apply only to the specialized
+single-device Qwen3-4B policy. Its conservative path keeps
 native weights for projections that do not stream. It enables the
 attention projections after exact BF16 checks against the native projections in
 each selected batch bucket. It includes each MLP projection in the cache policy

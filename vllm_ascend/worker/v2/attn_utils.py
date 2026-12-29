@@ -487,8 +487,9 @@ def build_attn_metadata(
                 if not for_cudagraph_capture and model_specific_attn_metadata is not None
                 else {}
             )
-            if defer_fa3_scheduler:
-                # The LEAGLE runner validates that every target group is native FA3.
+            if defer_fa3_scheduler and not isinstance(attn_metadata_builder, GDNAttentionMetadataBuilder):
+                # The LEAGLE runner admits only native FA3 and optional GDN.
+                # GDN binds its state before replay and has no FA3 scheduler.
                 attn_metadata_extra_kwargs["defer_scheduler_metadata"] = True
             if is_dsa_builder:
                 # DSA cache groups share request-level metadata during replay.

@@ -870,6 +870,52 @@ def test_fa3_draft_capture_registers_actual_token_bucket(fa3):
     assert 28 in builder.capture_sizes
 
 
+@pytest.mark.parametrize("width", [8, 16])
+def test_leagle_hybrid_fa3_deferred_scheduler_reuses_capture_storage(fa3, width):
+    builder = object.__new__(fa3.AscendFlashAttentionMetadataBuilder)
+    builder.device = torch.device("cpu")
+    builder.capture_sizes = set()
+    builder.capture_query_len = width
+    builder.max_num_reqs = 1
+    builder.block_size = 128
+    spec = (8, 1, 256, torch.bfloat16, 1 / 16, 0.0, None)
+    builder.scheduler_specs = {spec}
+    builder.scheduler_buffers = {}
+    offsets = torch.tensor([0, width], dtype=torch.int32)
+    common = NS(
+        pcp_partitioned=False,
+        num_reqs=1,
+        num_actual_tokens=width,
+        num_input_tokens=width,
+        max_query_len=width,
+        query_start_loc=offsets,
+        query_start_loc_cpu=offsets,
+        seq_lens=torch.tensor([120], dtype=torch.int32),
+        block_table_tensor=torch.tensor([[1, 2]], dtype=torch.int32),
+        slot_mapping=torch.arange(width),
+        causal=True,
+    )
+
+    def scheduler(**kwargs):
+        assert kwargs["max_seqlen_q"] == width
+        assert kwargs["page_size"] == 128
+        return torch.full((64,), int(kwargs["cache_seqlens"][0]), dtype=torch.uint8)
+
+    with patch.object(fa3, "get_scheduler_metadata", side_effect=scheduler) as schedule:
+        captured = builder.build_for_cudagraph_capture(common)
+        tiling = captured.scheduler_metadata[spec]
+        for step, length in enumerate((122, 122 + width, 123 + width), start=1):
+            common.seq_lens[0] = length
+            replay = builder.build(0, common, defer_scheduler_metadata=True)
+            assert schedule.call_count == step
+            assert replay.scheduler_metadata[spec].data_ptr() == tiling.data_ptr()
+            builder.update_scheduler_metadata(captured)
+            assert torch.all(tiling == length)
+        common.block_table_tensor = common.block_table_tensor.clone()
+        with pytest.raises(RuntimeError, match="missing its captured scheduler metadata"):
+            builder.build(0, common, defer_scheduler_metadata=True)
+
+
 def test_minimax_fa3_graph_metadata_keeps_storage_across_batch_sizes(fa3):
     builder = object.__new__(fa3.AscendFlashAttentionMetadataBuilder)
     builder.device = torch.device("cpu")

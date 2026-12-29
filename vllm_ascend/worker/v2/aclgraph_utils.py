@@ -246,7 +246,13 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
                     assert self.capture_stream is not None
                     torch.npu.current_stream().wait_stream(self.capture_stream)
                 if target_inputs is not None and any(target_inputs.supports(desc) for desc in self.graphs):
-                    if target_inputs.fa3_builders:
+                    if target_inputs.hybrid:
+                        logger.info_once(
+                            "LEAGLE hybrid target decode graph captured token assembly and KV slots. "
+                            "FA3 scheduler in graph=%s.",
+                            bool(target_inputs.fa3_builders),
+                        )
+                    elif target_inputs.fa3_builders:
                         logger.info_once("LEAGLE target input preparation and FA3 tiling captured in the FULL graph.")
                     else:
                         logger.info_once("LEAGLE target input preparation captured in the FIA FULL target graph.")

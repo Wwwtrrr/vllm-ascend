@@ -1220,6 +1220,7 @@ def _setup_worker_and_scheduler(
     if (
         getattr(ascend_config, "leagle_target_device_fa3", None) is True
         and vllm_config.model_config.is_hybrid
+        and cache_config.num_gpu_blocks is None
         and not cache_config.user_specified_block_size
         and cache_config.block_size < 128
     ):
