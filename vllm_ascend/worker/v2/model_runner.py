@@ -19,11 +19,13 @@
 
 import inspect
 import logging
-from collections.abc import Mapping
+from collections.abc import Callable
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import replace
+from functools import partial
 from typing import TYPE_CHECKING, Any
+from unittest.mock import patch
 
 import numpy as np
 import numpy.typing as npt
@@ -80,7 +82,7 @@ from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state, target_attn_groups_without_draft_flashmla
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.attention.mxfp_v_scale import MXFPScalePages
-from vllm_ascend.attention.tree_attention.common_tree import get_glm_tree_spec_config
+from vllm_ascend.attention.tree_attention.common_tree import get_glm_tree_spec_config, uses_dflash2
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     bind_dspark_context_receiver,
@@ -171,8 +173,6 @@ from vllm_ascend.worker.v2.utils import (
 if TYPE_CHECKING:
     from vllm.v1.worker.utils import AttentionGroup
 
-    from vllm_ascend.worker.v2.tree_spec_manager import TreeCommitCoordinator
-
 
 def _should_skip_dp_metadata_sync(config: VllmConfig, collective_draft: bool) -> bool:
     if collective_draft:
@@ -221,7 +221,7 @@ class NPUModelRunner(GPUModelRunner):
     kv_connector: KVConnector
     max_num_reqs: int
     max_num_tokens: int
-    tree_commit: "TreeCommitCoordinator | None" = None
+    _tree_sampling: Callable[[ExecuteModelState], AbstractContextManager] | None = None
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         # Ascend-specific configurations
@@ -435,16 +435,12 @@ class NPUModelRunner(GPUModelRunner):
         if getattr(self.speculator, "spec_tree_parents", None) is not None:
             from vllm_ascend.worker.v2.spec_decode.tree.rejection_sampler import TreeRejectionSampler
 
-            # Sparse attention consumes branch visibility as well as the parent table.
-            track_visibility = getattr(self.model_state, "requires_tree_visibility", False)
+            # Only sparse tree commits need branch visibility in addition to parents.
+            bind = getattr(self.model_state, "bind_tree_commit", None)
+            self._tree_sampling = bind(self) if bind is not None else None
             self.spec_tree = AscendSpecTreeInputs(
-                self.speculator.spec_tree_parents, self.input_buffers, track_visibility=track_visibility
+                self.speculator.spec_tree_parents, self.input_buffers, track_visibility=self._tree_sampling is not None
             )
-            if track_visibility:
-                from vllm_ascend.worker.v2.tree_spec_manager import TreeCommitCoordinator
-
-                self.tree_commit = TreeCommitCoordinator(self)
-                self.model_state.tree_commit = self.tree_commit
             self.rejection_sampler = TreeRejectionSampler(
                 self.sampler, self.max_num_reqs, self.spec_tree.parents.shape[1], self.device
             )
@@ -483,8 +479,8 @@ class NPUModelRunner(GPUModelRunner):
 
         state = self.execute_model_state
         self._lmhead_pad_size = self._get_lmhead_pad_size(state) if state is not None and lmhead_tp_enable() else None
-        if self.tree_commit is not None and state is not None:
-            with self.tree_commit.sampling(state):
+        if self._tree_sampling is not None and state is not None:
+            with self._tree_sampling(state):
                 output = super().sample_tokens(grammar_output)
         else:
             output = super().sample_tokens(grammar_output)
@@ -636,7 +632,10 @@ class NPUModelRunner(GPUModelRunner):
         allocation_config = kv_cache_config
         if is_hisparse_ascendstore_enabled(self.vllm_config, kv_cache_config):
             allocation_config = aligned_hisparse_allocation_config(kv_cache_config)
-        with graph_manager_wrapper(self):
+        # TODO(vllm-project/vllm): Remove this scoped substitution once the upstream
+        # runner accepts a graph manager factory. Only the owning runner is extra.
+        manager = partial(ModelAclGraphManager, model_runner=self)
+        with patch.object(vllm_model_runner, "ModelCudaGraphManager", manager):
             self._initialize_kv_cache_upstream(allocation_config, kv_cache_allocation_context)
             # PCP owns the local-row capacity; FIA may append one padding
             # request for either target or draft metadata.
@@ -1054,14 +1053,6 @@ class NPUModelRunner(GPUModelRunner):
                 super().profile_run(**profile_kwargs)
             finally:
                 self.max_num_tokens = global_tokens
-
-    def add_requests(self, scheduler_output: SchedulerOutput) -> None:
-        super().add_requests(scheduler_output)
-        if self.spec_tree is not None:
-            # Discard the previous occupant's parents when vLLM resets the draft IDs.
-            for request in scheduler_output.scheduled_new_reqs:
-                slot = self.req_states.req_id_to_index[request.req_id]
-                self.spec_tree.parents_by_req[slot].copy_(self.spec_tree.chain[slot])
 
     def update_requests(self, scheduler_output: SchedulerOutput) -> None:
         if not scheduler_output.kv_cache_block_copies:
@@ -1529,7 +1520,7 @@ class NPUModelRunner(GPUModelRunner):
             # A tree step consumes target IDs only. Preserve vLLM's ordinary
             # projection for the initial token, masked logits and diagnostics.
             if (
-                self.tree_commit is not None
+                self._tree_sampling is not None
                 and self.model_state.supports_sharded_verify
                 and input_batch.num_draft_tokens
                 and grammar_output is None
@@ -1694,13 +1685,10 @@ class NPUModelRunner(GPUModelRunner):
             return True
 
         spec = self.speculative_config
-        if (  # noqa: SIM103
-            spec is not None
+        if (
+            uses_dflash2(spec)
             and self.speculator is not None
-            and spec.method == "dflash"
             and self.model_config.hf_text_config.model_type in ("glm_moe_dsa", "glm5_next_text")
-            and spec.draft_model_config is not None
-            and "DFlash2DraftModel" in (spec.draft_model_config.architectures or [])
         ):
             return True
 
@@ -1729,10 +1717,7 @@ class NPUModelRunner(GPUModelRunner):
                 # Only this Qwen hybrid has been validated without the runner's CPU length snapshot.
                 return (
                     architecture == "Qwen3_5ForConditionalGeneration"
-                    and spec is not None
-                    and spec.method == "dflash"
-                    and spec.draft_model_config is not None
-                    and "DFlash2DraftModel" in (spec.draft_model_config.architectures or ())
+                    and uses_dflash2(spec)
                     and isinstance(getattr(self, "model_state", None), MambaHybridModelState)
                     and self.vllm_config.kv_transfer_config is None
                 )
@@ -2009,40 +1994,6 @@ class NPUModelRunner(GPUModelRunner):
         )
         query_start_loc_np[num_reqs + 1 : num_reqs_padded + 1] = last_loc + cumulative_padding
         return query_start_loc_np, num_reqs_padded
-
-
-@contextmanager
-def graph_manager_wrapper(model_runner):
-    """Context manager to override graph manager."""
-    original_graph_manager = vllm_model_runner.ModelCudaGraphManager
-
-    def factory(  # type: ignore[misc]
-        vllm_config: VllmConfig,
-        device: torch.device,
-        cudagraph_mode: CUDAGraphMode,
-        lora_capture_cases: list[int] | None = None,
-        varlen_decode: bool = False,
-        ubatch_runner: Any = None,
-        *,
-        decode_query_lens: Mapping[int, int] | None = None,
-    ):
-        assert decode_query_lens is not None
-        return ModelAclGraphManager(
-            vllm_config,
-            device,
-            cudagraph_mode,
-            decode_query_lens,
-            model_runner,
-            lora_capture_cases=lora_capture_cases,
-            varlen_decode=varlen_decode,
-            ubatch_runner=ubatch_runner,
-        )
-
-    try:
-        vllm_model_runner.ModelCudaGraphManager = factory
-        yield
-    finally:
-        vllm_model_runner.ModelCudaGraphManager = original_graph_manager
 
 
 @contextmanager

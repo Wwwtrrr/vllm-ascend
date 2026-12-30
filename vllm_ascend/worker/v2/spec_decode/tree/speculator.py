@@ -6,6 +6,7 @@ from typing import Any
 import torch
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
+from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import DFlash2Speculator
 
@@ -19,6 +20,7 @@ class AscendMegaTreeSpeculator(AscendDFlashSpeculator):
     """Share the DFlash2 proposal and parent buffers across tree backends."""
 
     _speculator_name = "DFlash2Tree"
+    _compacts_inputs_on_commit = False
     draft_tokens: torch.Tensor
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
@@ -41,6 +43,13 @@ class AscendMegaTreeSpeculator(AscendDFlashSpeculator):
         super().load_model(target_model)
         self.tree_head = MegaTreeHead(self.model, self.candidate_size)
 
+    def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
+        super().add_request(req_index, new_req_data)
+        # Reset the previous occupant's parents together with the draft IDs.
+        chain = getattr(self.target_input_buffers, "spec_tree_chain", None)
+        assert chain is not None
+        self.spec_tree_parents[req_index].copy_(chain[req_index])
+
     # TODO(vllm-project/vllm): [PATCH] Drop both DFlash overrides when replay stages the complete tree context once.
     def _num_graph_context_tokens(self, num_reqs: int) -> int:
         # DFlash stages the suffix beyond this count before replay. Keep the
@@ -52,16 +61,6 @@ class AscendMegaTreeSpeculator(AscendDFlashSpeculator):
         # Context KV is already complete. Only the draft FA3 tiling belongs here.
         if attn_metadata is not None and self.supports_decode_metadata_update:
             self._update_draft_decode_metadata(attn_metadata, num_reqs)
-
-    def _prepare_tree_proposal(
-        self,
-        input_batch: InputBatch,
-        last_hidden_states: torch.Tensor,
-        aux_hidden_states: list[torch.Tensor] | None,
-        dummy_run: bool,
-        num_speculative_tokens: int | None,
-    ) -> None:
-        raise NotImplementedError
 
     # TODO(vllm-project/vllm#71962): [PATCH] Share LiteTree proposal hooks once they handle batched DFlash2 compaction.
     def propose(
@@ -84,9 +83,13 @@ class AscendMegaTreeSpeculator(AscendDFlashSpeculator):
         is_profile: bool = False,
         num_speculative_tokens: int | None = None,
     ) -> torch.Tensor:
-        self._prepare_tree_proposal(
-            input_batch, last_hidden_states, aux_hidden_states, dummy_run, num_speculative_tokens
-        )
+        if self._compacts_inputs_on_commit:
+            # The fused commit uses the fixed target budget, which may exceed the draft depth.
+            if num_speculative_tokens not in (None, 0, self._parents.shape[1] - 1):
+                raise ValueError("Tree speculation requires a fixed target node budget")
+        elif not dummy_run and (path := self.model_state.tree.path) is not None:
+            # DFlash consumes a contiguous context prefix, even for a non-linear accepted path.
+            compact_draft_inputs(input_batch, path, last_hidden_states, aux_hidden_states)
         tokens = super().propose(
             input_batch,
             attn_metadata,
@@ -154,16 +157,3 @@ class AscendMegaTreeSpeculator(AscendDFlashSpeculator):
 # the hybrid path's model initialization and proposal setup.
 class AscendDFlash2TreeSpeculator(AscendMegaTreeSpeculator, DFlash2Speculator, AscendDFlashSpeculator):
     """MegaTree on the hybrid model, retaining DFlash2's upstream hooks."""
-
-    def _prepare_tree_proposal(
-        self,
-        input_batch: InputBatch,
-        last_hidden_states: torch.Tensor,
-        aux_hidden_states: list[torch.Tensor] | None,
-        dummy_run: bool,
-        num_speculative_tokens: int | None,
-    ) -> None:
-        # DFlash consumes a contiguous context prefix, even for a non-linear accepted path.
-        path = None if dummy_run else self.model_state.tree.path
-        if path is not None:
-            compact_draft_inputs(input_batch, path, last_hidden_states, aux_hidden_states)

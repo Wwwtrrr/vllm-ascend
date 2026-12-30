@@ -1855,7 +1855,12 @@ def test_initialize_kv_cache_installs_aclgraph_factory_and_pcp(a5, architecture)
         ) as create_kvpp,
     ):
         runner.initialize_kv_cache(kv_cache_config)
-        query_kwargs: dict[str, Any] = {"decode_query_lens": {1: 8}}
+        query_kwargs: dict[str, Any] = {
+            "decode_query_lens": {1: 8, 16: 2},
+            "lora_capture_cases": [0, 1],
+            "varlen_decode": False,
+            "ubatch_runner": object(),
+        }
         seen["factory"](runner.vllm_config, torch.device("cpu"), CUDAGraphMode.FULL, **query_kwargs)
 
     prepare_kda.assert_called_once_with(runner.compilation_config.static_forward_context, 8)
@@ -1866,7 +1871,9 @@ def test_initialize_kv_cache_installs_aclgraph_factory_and_pcp(a5, architecture)
     assert seen["cfg"] == kv_cache_config
     assert seen["cfg"] is not kv_cache_config
     assert vllm_model_runner.ModelCudaGraphManager is original
-    acl_cls.assert_called_once()
+    acl_cls.assert_called_once_with(
+        runner.vllm_config, torch.device("cpu"), CUDAGraphMode.FULL, model_runner=runner, **query_kwargs
+    )
     create_kvpp.assert_called_once()
     assert runner.kvpp == "kvpp"
     assert runner.model_state.kvpp_runtime == "kvpp"
@@ -3830,20 +3837,31 @@ def test_tree_precomputed_slots_survive_rope_remapping():
     )
 
 
-def test_tree_resets_parents_only_for_readmitted_slots():
-    from vllm_ascend.worker.v2.spec_decode.tree_utils.tree import AscendSpecTreeInputs
+@pytest.mark.parametrize("sparse", [False, True])
+def test_tree_resets_parents_only_for_readmitted_slots(sparse):
+    from vllm_ascend.worker.v2.model_states.tree_dsa import AscendTreeDSAModelState
+    from vllm_ascend.worker.v2.spec_decode.tree.speculator import AscendMegaTreeSpeculator
 
-    runner = NPUModelRunner.__new__(NPUModelRunner)
-    runner.req_states = SimpleNamespace(req_id_to_index={"kept": 0})
+    runner = _make_dump_runner()
+    runner.device = torch.device("cpu")
+    runner.sampler = Mock()
+    if sparse:
+        runner.model_state = AscendTreeDSAModelState.__new__(AscendTreeDSAModelState)
+    runner.speculator = AscendMegaTreeSpeculator.__new__(AscendMegaTreeSpeculator)
     parents = torch.tensor([[-1, 0, 0, 1], [-1, 0, 0, 2]], dtype=torch.int32)
-    runner.spec_tree = AscendSpecTreeInputs(parents, SimpleNamespace(), track_visibility=True)
-    output = SimpleNamespace(scheduled_new_reqs=[SimpleNamespace(req_id="resumed")])
-
-    def admit(scheduler_output):
-        runner.req_states.req_id_to_index[scheduler_output.scheduled_new_reqs[0].req_id] = 1
-
-    with patch.object(GPUModelRunner, "add_requests", side_effect=admit):
-        runner.add_requests(output)
+    runner.speculator.spec_tree_parents = parents
+    runner.speculator.target_input_buffers = runner.input_buffers
+    with patch.object(GPUModelRunner, "load_model"):
+        runner.load_model()
+    assert (runner.spec_tree.visibility is not None) is sparse
+    if sparse:
+        step = SimpleNamespace()
+        with runner._tree_sampling(step):
+            assert runner.model_state.tree_commit._step is step
+        assert runner.model_state.tree_commit._step is None
+    else:
+        assert runner._tree_sampling is None
+    runner.speculator.add_request(1, SimpleNamespace(req_id="resumed"))
     assert parents.tolist() == [[-1, 0, 0, 1], [-1, 0, 1, 2]]
 
 
@@ -3862,7 +3880,7 @@ def test_linear_dflash2_keeps_target_logits_and_upstream_sampling(additional_con
     runner.model.logits_processor = processor
     with patch.object(GPUModelRunner, "load_model"):
         runner.load_model()
-    assert runner.tree_commit is None
+    assert runner._tree_sampling is None
     assert runner.model.logits_processor is processor
     assert processor.max_gather_rows is None
     batch = SimpleNamespace(positions=torch.arange(4))

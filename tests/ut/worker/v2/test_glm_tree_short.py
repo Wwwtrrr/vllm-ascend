@@ -11,8 +11,9 @@ import torch
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 
+from tests.glm_tree_utils import make_index_plan
 from vllm_ascend.attention.indexer import QLIMetadataConfig
-from vllm_ascend.attention.tree_attention.dsa_layout import make_index_plan, short_tree_possible
+from vllm_ascend.attention.tree_attention.dsa_layout import short_tree_possible
 from vllm_ascend.worker.v2.model_states import tree_dsa
 
 
@@ -154,7 +155,6 @@ class TestShortTree(TestCase):
         self.state._qli_buffers = {}
         self.state._mla_tables = {}
         self.state._uniform_rows = {}
-        self.state._reported_widths = set()
         self.state._short_enabled = False
         self.state.vllm_config = SimpleNamespace(cache_config=SimpleNamespace(cache_dtype="fp8"))
         pages = torch.arange(1, 8193, dtype=torch.int32).view(1, -1)
@@ -222,6 +222,31 @@ class TestShortTree(TestCase):
             self.assertEqual(replayed_mla.lengths.data_ptr(), captured_mla.lengths.data_ptr())
             self.assertEqual(replayed.qli_inputs.seq_lens[0].item(), (1 << 20) - 63)
             self.assertEqual(replayed_mla.lengths[0].item(), (1 << 20) - 63)
+
+
+def test_graph_buckets_use_tree_budget_only_for_mixed_full_graphs():
+    from vllm_ascend.worker.v2 import aclgraph_utils as graphs
+
+    manager = graphs.ModelAclGraphManager.__new__(graphs.ModelAclGraphManager)
+    manager.vllm_config = SimpleNamespace(
+        additional_config={"tree_spec_config": {"budget": 7, "draft_lm_head": "head.safetensors"}}
+    )
+    manager.max_num_reqs = 2
+    full = CUDAGraphMode.FULL
+    buckets = [BatchExecutionDescriptor(full, n, 2) for n in (24, 16, 12, 8)]
+    manager._capture_descs = {full: buckets}
+    manager._candidates = {(8, 0): buckets, (24, 0): buckets[:1]}
+    with patch.object(graphs.ModelCudaGraphManager, "_init_candidates"):
+        manager.cudagraph_mode = full
+        manager._init_candidates()
+        expected = [BatchExecutionDescriptor(full, n, n // 8, 8) for n in (16, 8)]
+        assert manager._capture_descs[full] == expected
+        assert manager._candidates == {(8, 0): expected, (24, 0): []}
+
+        manager.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
+        manager._decode_descs = {(8, 0, 1): expected}
+        manager._init_candidates()
+        assert manager._decode_descs[8, 0, 1] is expected
 
 
 def test_non_tree_w16_uses_only_the_original_target_graph():

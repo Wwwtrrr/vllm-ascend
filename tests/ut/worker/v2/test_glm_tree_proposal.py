@@ -17,6 +17,31 @@ from vllm_ascend.worker.v2.spec_decode.tree.glm_speculator import AscendGlmDFlas
 from vllm_ascend.worker.v2.spec_decode.tree.head import MegaTreeHead
 
 
+def test_glm_graph_stages_only_live_context_before_replay():
+    draft = object.__new__(AscendGlmDFlash2TreeSpeculator)
+    draft._configure_decode_metadata_update()
+    assert not draft.supports_decode_metadata_update
+    draft._num_rejected = None
+    draft._layer_group_idx = None
+    draft._context_slot_mappings = torch.arange(32).view(1, 32)
+    draft.context_positions = torch.arange(32)
+    draft.hidden_states = torch.zeros(32, 2)
+    draft.model = Mock()
+    draft._update_draft_decode_metadata = Mock()
+    batch = NS(num_reqs=1, num_tokens=16)
+    hidden = torch.randn(16, 2)
+    for dummy in (True, False):
+        draft._prepare_graph_replay(batch, 2, hidden, None, torch.tensor([9]), dummy)
+        draft._prepare_graph_forward(2, {})
+    store = draft.model.precompute_and_store_context_kv
+    store.assert_called_once()
+    states, positions, slots = store.call_args.args
+    assert torch.equal(states, hidden)
+    assert torch.equal(positions, torch.arange(16))
+    assert torch.equal(slots, torch.arange(16))
+    draft._update_draft_decode_metadata.assert_not_called()
+
+
 @pytest.mark.parametrize("batch", [1, 2, 4, 8])
 def test_raw_lattice_uses_only_candidate_scores(batch, monkeypatch):
     depth, k = 15, 16
@@ -131,3 +156,13 @@ def test_glm_proposal_publishes_only_live_draft_parents(budget, depth, skip_draf
     if num_drafts and not dummy_run:
         expected[batch.idx_mapping] = draft._parents[:2]
     assert torch.equal(draft.spec_tree_parents, expected)
+
+
+@pytest.mark.parametrize(("requested", "dummy"), [(7, False), (15, True), (63, False)])
+def test_glm_proposal_rejects_changes_to_the_commit_budget(requested, dummy):
+    draft = object.__new__(AscendGlmDFlash2TreeSpeculator)
+    draft.num_speculative_steps = 15
+    draft._parents = torch.empty((1, 32), dtype=torch.int32)
+    state = torch.zeros(1)
+    with pytest.raises(ValueError, match="fixed target node budget"):
+        draft.propose(NS(), {}, {}, state, None, *([state] * 6), num_speculative_tokens=requested, dummy_run=dummy)

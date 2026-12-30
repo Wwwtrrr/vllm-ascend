@@ -144,6 +144,8 @@ def _prepare_linear_decode_inputs_kernel(
 
 class PrepareLinearDecodeInputsKernel(AscendTritonJitKernel["PrepareLinearDecodeInputsKernel.CompileKey"]):
     kernel = _prepare_linear_decode_inputs_kernel
+    # Warmup and runtime already supply the kernel's named arguments.
+    bind_launch_inputs = False
 
     @dataclass(frozen=True)
     class CompileKey:
@@ -190,34 +192,8 @@ class PrepareLinearDecodeInputsKernel(AscendTritonJitKernel["PrepareLinearDecode
         )
 
     @kernel_launcher
-    def __call__(
-        self,
-        idx_mapping_ptr,
-        cu_num_logits_ptr,
-        query_start_loc_ptr,
-        num_computed_tokens_ptr,
-        prefill_len_ptr,
-        last_sampled_tokens_ptr,
-        draft_tokens_ptr,
-        draft_tokens_stride: int,
-        expanded_idx_mapping_ptr,
-        expanded_local_pos_ptr,
-        positions_ptr,
-        seq_lens_ptr,
-        input_ids_ptr,
-        logits_indices_ptr,
-        max_num_reqs: int,
-        table_ptrs,
-        table_strides_ptr,
-        slot_mappings_ptr,
-        NUM_GROUPS: int,
-        PAGE_SIZE: int,
-        SLOT_CAPACITY: int,
-        PAD_ID: int,
-        NUM_NEW_SAMPLED_TOKENS: int,
-        BLOCK_T: int,
-    ) -> LaunchSpec:
-        return (idx_mapping_ptr.shape[0] + 1,), {}
+    def __call__(self, **inputs) -> LaunchSpec:
+        return (inputs["idx_mapping_ptr"].shape[0] + 1,), inputs
 
 
 fused_linear_spec_prep = PrepareLinearDecodeInputsKernel()
@@ -254,24 +230,24 @@ def prepare_linear_decode_inputs(
     expanded_local_pos = torch.empty(total_num_logits, dtype=torch.int32, device=idx_mapping.device)
     logits_indices = torch.empty(total_num_logits, dtype=torch.int64, device=input_ids.device)
     fused_linear_spec_prep(
-        idx_mapping,
-        cu_num_logits,
-        query_start_loc,
-        num_computed_tokens,
-        prefill_len,
-        last_sampled_tokens,
-        draft_tokens,
-        draft_tokens.stride(0),
-        expanded_idx_mapping,
-        expanded_local_pos,
-        positions,
-        seq_lens,
-        input_ids,
-        logits_indices,
-        seq_lens.shape[0],
-        slot_tables.block_table_ptrs if slot_tables is not None else None,
-        slot_tables.block_table_strides if slot_tables is not None else None,
-        slot_tables.slot_mappings if slot_tables is not None else None,
+        idx_mapping_ptr=idx_mapping,
+        cu_num_logits_ptr=cu_num_logits,
+        query_start_loc_ptr=query_start_loc,
+        num_computed_tokens_ptr=num_computed_tokens,
+        prefill_len_ptr=prefill_len,
+        last_sampled_tokens_ptr=last_sampled_tokens,
+        draft_tokens_ptr=draft_tokens,
+        draft_tokens_stride=draft_tokens.stride(0),
+        expanded_idx_mapping_ptr=expanded_idx_mapping,
+        expanded_local_pos_ptr=expanded_local_pos,
+        positions_ptr=positions,
+        seq_lens_ptr=seq_lens,
+        input_ids_ptr=input_ids,
+        logits_indices_ptr=logits_indices,
+        max_num_reqs=seq_lens.shape[0],
+        table_ptrs=slot_tables.block_table_ptrs if slot_tables is not None else None,
+        table_strides_ptr=slot_tables.block_table_strides if slot_tables is not None else None,
+        slot_mappings_ptr=slot_tables.slot_mappings if slot_tables is not None else None,
         NUM_GROUPS=groups,
         PAGE_SIZE=page_size,
         SLOT_CAPACITY=capacity,

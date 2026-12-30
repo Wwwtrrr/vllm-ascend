@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import math
 from contextlib import contextmanager
-from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import torch
@@ -13,10 +12,10 @@ from vllm.logger import logger
 from vllm.utils.torch_utils import async_tensor_h2d as async_copy_to_gpu
 from vllm.v1.kv_cache_interface import MLAAttentionSpec, SparseCacheRole
 
-from vllm_ascend.attention.tree_attention.common_tree import TreeShape
 from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.ops.triton.spec_decode.tree.tree_commit import fused_tree_commit
+from vllm_ascend.worker.utils import iter_kv_cache_copy_tensors
 from vllm_ascend.worker.v2.spec_decode.tree_utils.commit import compact_draft_inputs
 
 if TYPE_CHECKING:
@@ -56,8 +55,17 @@ class TreeCommitCoordinator:
             return
         state = self._step
         assert state is not None and state.input_batch is batch
-        if self._target_replayed(batch):
-            query = self._query()
+        desc = batch.tree_target_graph_desc
+        manager = self.runner.cudagraph_manager
+        if (
+            desc is not None
+            and desc.cg_mode == CUDAGraphMode.FULL
+            and manager is not None
+            and manager.hidden_states is not None
+        ):
+            if self._query_tables is None:
+                self._query_tables = _build_query_tables([manager.hidden_states, *manager.aux_hidden_states])
+            query = self._query_tables
         else:
             assert state.hidden_states is not None
             query = _packed_step_queries(batch, state.hidden_states, state.aux_hidden_states)
@@ -81,28 +89,6 @@ class TreeCommitCoordinator:
             num_tokens=batch.num_tokens,
         )
 
-    def _target_replayed(self, input_batch) -> bool:
-        desc = input_batch.tree_target_graph_desc
-        manager = self.runner.cudagraph_manager
-        return (
-            manager is not None
-            and manager.hidden_states is not None
-            and desc is not None
-            and desc.cg_mode == CUDAGraphMode.FULL
-        )
-
-    def _query(self):
-        if self._query_tables is None:
-            manager = self.runner.cudagraph_manager
-            tensors = [manager.hidden_states, *manager.aux_hidden_states]
-            tensors = [as_cache_words(t) for t in tensors]
-            self._query_tables = _build_query_tables(tensors)
-        return self._query_tables
-
-
-def _int64(values, device):
-    return torch.tensor(values, dtype=torch.int64, device=device)
-
 
 def _glm_commit_layers(group, draft_names: set[str]) -> dict[str, bool]:
     """Return target token caches and whether each is an indexer.
@@ -119,25 +105,6 @@ def _glm_commit_layers(group, draft_names: set[str]) -> dict[str, bool]:
             continue
         layers[name] = isinstance(spec, AscendSFAIndexerCacheSpec) or spec.cache_role == SparseCacheRole.INDEXER
     return layers
-
-
-def iter_unique_kv_cache_tensors(kv_cache) -> list[torch.Tensor]:
-    """Yield slot-major K/V tensors from a layer ``kv_cache`` binding."""
-    if kv_cache is None:
-        return []
-    if isinstance(kv_cache, (tuple, list)):
-        out: list[torch.Tensor] = []
-        for item in kv_cache:
-            if isinstance(item, torch.Tensor) and item.ndim >= 2:
-                out.append(item)
-            elif isinstance(item, (tuple, list)):
-                out.extend(iter_unique_kv_cache_tensors(item))
-        return out
-    if isinstance(kv_cache, torch.Tensor) and kv_cache.ndim >= 2:
-        if kv_cache.shape[0] == 2 and kv_cache.ndim >= 3:
-            return [kv_cache[0], kv_cache[1]]
-        return [kv_cache]
-    return []
 
 
 def as_cache_words(tensor: torch.Tensor) -> torch.Tensor:
@@ -167,24 +134,16 @@ def _build_kv_tables(runner):
             raise RuntimeError("Target KV manager block size must be a multiple of the kernel block size")
         slot = len(groups)
         groups.append((block_table, block_size, kernel_block_size))
-        for layer_name in glm_layers:
+        for layer_name, is_indexer in glm_layers.items():
             layer = ctx.get(layer_name)
             if layer is None:
                 continue
-            for tensor in iter_unique_kv_cache_tensors(layer.kv_cache):
-                if not tensor.numel():
+            # Use the block-copy iterator for MLA records and indexer key/scale planes.
+            for tensor in iter_kv_cache_copy_tensors((layer.kv_cache,)):
+                if tensor.ndim < 2 or not tensor.numel():
                     continue
-                if glm_layers[layer_name]:
-                    index_layers.add(layer_name)
-                else:
-                    target_layers.add(layer_name)
-                key = (
-                    group_id,
-                    tensor.data_ptr(),
-                    tuple(tensor.shape),
-                    tuple(tensor.stride()),
-                    tensor.dtype,
-                )
+                (index_layers if is_indexer else target_layers).add(layer_name)
+                key = (group_id, tensor.data_ptr(), tensor.shape, tensor.stride(), tensor.dtype)
                 if key in seen:
                     continue
                 seen.add(key)
@@ -211,22 +170,25 @@ def _build_kv_tables(runner):
         len(layers),
         len(groups),
     )
-    device = layers[0][0].device
-    width = max((math.prod(t.shape[2:]) for t, _ in layers), default=0)
+
+    def column(values, dtype=torch.int32):
+        return torch.tensor(values, dtype=dtype, device=layers[0][0].device)
+
+    widths = [math.prod(t.shape[2:]) for t, _ in layers]
     return {
-        "bases": _int64([t.data_ptr() for t, _ in layers], device),
-        "stride0": _int64([t.stride(0) for t, _ in layers], device),
-        "stride1": _int64([t.stride(1) for t, _ in layers], device),
-        "widths": torch.tensor([math.prod(t.shape[2:]) for t, _ in layers], dtype=torch.int32, device=device),
-        "capacity": torch.tensor([t.shape[0] for t, _ in layers], dtype=torch.int32, device=device),
-        "group": torch.tensor([slot for _, slot in layers], dtype=torch.int32, device=device),
-        "bt_bases": _int64([bt.data_ptr() for bt, _, _ in groups], device),
-        "bt_strides": _int64([bt.stride(0) for bt, _, _ in groups], device),
-        "bt_block_size": torch.tensor([bs for _, bs, _ in groups], dtype=torch.int32, device=device),
-        "bt_kernel_block_size": torch.tensor([bs for _, _, bs in groups], dtype=torch.int32, device=device),
-        "bt_width": torch.tensor([bt.shape[1] for bt, _, _ in groups], dtype=torch.int32, device=device),
+        "bases": column([t.data_ptr() for t, _ in layers], torch.int64),
+        "stride0": column([t.stride(0) for t, _ in layers], torch.int64),
+        "stride1": column([t.stride(1) for t, _ in layers], torch.int64),
+        "widths": column(widths),
+        "capacity": column([t.shape[0] for t, _ in layers]),
+        "group": column([slot for _, slot in layers]),
+        "bt_bases": column([bt.data_ptr() for bt, _, _ in groups], torch.int64),
+        "bt_strides": column([bt.stride(0) for bt, _, _ in groups], torch.int64),
+        "bt_block_size": column([bs for _, bs, _ in groups]),
+        "bt_kernel_block_size": column([bs for _, _, bs in groups]),
+        "bt_width": column([bt.shape[1] for bt, _, _ in groups]),
         "layers": len(layers),
-        "max_row": width,
+        "max_row": max(widths),
     }
 
 
@@ -253,47 +215,17 @@ def _packed_step_queries(input_batch: AscendInputBatch, hidden: torch.Tensor, au
         )
     ):
         return None
-    return _build_query_tables([as_cache_words(t) for t in tensors])
+    return _build_query_tables(tensors)
 
 
 def _build_query_tables(tensors):
     """Use the persistent FULL buffers or the eager step's own outputs."""
-    for tensor in tensors:
-        if tensor.ndim != 2 or tensor.stride(1) != 1 or tensor.dtype != torch.int32:
-            raise RuntimeError("Target graph outputs must be row-contiguous 32-bit words")
+    tensors = [as_cache_words(t) for t in tensors]
+    if any(t.ndim != 2 for t in tensors):
+        raise RuntimeError("Target graph outputs must be row-contiguous 32-bit words")
     bases, strides, widths = async_copy_to_gpu(
         [[t.data_ptr() for t in tensors], [t.stride(0) for t in tensors], [t.shape[1] for t in tensors]],
         device=tensors[0].device,
         dtype=torch.int64,
     ).unbind(0)
     return {"bases": bases, "strides": strides, "widths": widths, "max_row": max(t.shape[1] for t in tensors)}
-
-
-def remap_graph_capture_candidates(graph_manager, tree_shape: TreeShape) -> None:
-    """Restrict FULL replay to uniform tree rows and keep token-keyed PIECEWISE graphs."""
-    if CUDAGraphMode.FULL not in graph_manager._capture_descs:
-        return
-
-    query_len = tree_shape.target_verification_width
-    remap = {}
-    for desc in graph_manager._capture_descs[CUDAGraphMode.FULL]:
-        if desc.uniform_token_count == query_len:
-            remap[desc] = desc
-        elif desc.uniform_token_count is None and desc.num_tokens % query_len == 0:
-            num_reqs = desc.num_tokens // query_len
-            if 0 < num_reqs <= graph_manager.max_num_reqs:
-                remap[desc] = replace(desc, num_reqs=num_reqs, uniform_token_count=query_len)
-    graph_manager._capture_descs[CUDAGraphMode.FULL] = list(remap.values())
-    # Prefill and mixed batches still use their original token buckets.
-    remap.update((desc, desc) for desc in graph_manager._capture_descs.get(CUDAGraphMode.PIECEWISE, ()))
-    for key, candidates in graph_manager._candidates.items():
-        graph_manager._candidates[key] = [remap[desc] for desc in candidates if desc in remap]
-    # Newer vLLM also dispatches uniform decode through a request-indexed
-    # table. Keep entire tables so request indices retain their meaning.
-    decode_descs = getattr(graph_manager, "_decode_descs", None)
-    if decode_descs is not None:
-        for key, candidates in tuple(decode_descs.items()):
-            if all(desc in remap for desc in candidates):
-                decode_descs[key] = [remap[desc] for desc in candidates]
-            else:
-                del decode_descs[key]

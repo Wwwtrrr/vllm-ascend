@@ -7,14 +7,13 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from tests.glm_tree_utils import WIDTH, make_index_plan
 from vllm_ascend.attention.indexer import QLIMetadataBuffers, QLIMetadataConfig
 from vllm_ascend.attention.tree_attention.dsa_layout import (
     PAGE,
     TREE_WIDTHS,
-    WIDTH,
     TreeSFARows,
     index_rows,
-    make_index_plan,
 )
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.ops.triton.spec_decode.tree.dsa_tree import fill_index_plan, short_tree_topk_, stage_index_keys_

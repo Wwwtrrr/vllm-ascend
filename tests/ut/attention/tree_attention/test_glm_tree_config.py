@@ -13,7 +13,6 @@ from vllm.exceptions import VLLMValidationError
 from vllm.sampling_params import SamplingParams
 
 from vllm_ascend.attention.tree_attention.common_tree import (
-    TreeShape,
     enforce_tree_scheduler,
     get_tree_spec_config,
     max_decode_width,
@@ -74,7 +73,6 @@ def test_glm_tree_config(batch_size, max_model_len, budget, depth):
     tree = get_tree_spec_config(config)
     assert tree is not None
     tree.validate_runtime(config)
-    assert TreeShape.from_config(config).target_verification_width == budget + 1
     assert max_decode_width(config) == budget + 1
     assert tree.indexer_scratch_blocks(batch_size) == 2 * (budget + 1) * batch_size
     enforce_tree_scheduler(config)
@@ -109,11 +107,13 @@ def test_glm_tree_sampling_options():
         ("tree", "draft_lm_head", ""),
         ("tree", "unknown", 1),
         ("cache_config", "enable_prefix_caching", True),
+        ("cache_config", "use_replayssm", True),
         ("cache_config", "block_size", 64),
         ("attention_config", "indexer_kv_dtype", "int8"),
         ("attention_config", "indexer_kv_dtype", "auto"),
         ("model_config", "logits_processors", ["example:BanToken"]),
         ("speculative_config", "enable_adaptive_verification", True),
+        ("speculative_config", "draft_model_config", NS(architectures=["DFlashDraftModel"])),
         ("speculative_config", "prefill_context_kv_only", True),
         ("parallel_config", "decode_context_parallel_size", 2),
         ("parallel_config", "pipeline_parallel_size", 2),

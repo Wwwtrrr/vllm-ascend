@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """GLM DSA target state for DFlash2 tree verification on Model Runner V2."""
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any
 
 import torch
@@ -17,9 +17,10 @@ from vllm_ascend.attention.indexer import (
     AscendSFAIndexerMetadata,
     QLIMetadata,
     QLIMetadataBuffers,
+    get_qli_metadata,
 )
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadata
-from vllm_ascend.attention.tree_attention.common_tree import TreeShape
+from vllm_ascend.attention.tree_attention.common_tree import max_decode_width
 from vllm_ascend.attention.tree_attention.dsa_layout import (
     PAGE,
     TreeIndexPlan,
@@ -83,9 +84,11 @@ class ShortIndexGraph(BatchExecutionDescriptor):
 class AscendTreeDSAModelState(AscendModelState):
     """Keep standard RoPE and KV writes with branch-aware sparse selection and attention."""
 
-    requires_tree_visibility = True
     supports_sharded_verify = True
-    tree_commit: TreeCommitCoordinator
+
+    def bind_tree_commit(self, runner):
+        self.tree_commit = TreeCommitCoordinator(runner)
+        return self.tree_commit.sampling
 
     def commit_tree_step(self, input_batch, num_sampled):
         """Commit the accepted sparse cache rows before vLLM advances the KV cursor."""
@@ -100,22 +103,17 @@ class AscendTreeDSAModelState(AscendModelState):
         self._qli_buffers: dict[str, QLIMetadataBuffers] = {}
         self._mla_tables: dict[tuple[str, int | None], torch.Tensor] = {}
         self._uniform_rows: dict[tuple[int, int], torch.Tensor] = {}
-        self._reported_widths: set[tuple[int, bool]] = set()
         self._reported_shards = False
         config = self.vllm_config
-        shape = TreeShape.from_config(config)
-        assert shape is not None
-        self._tree_width = shape.target_verification_width
+        self._tree_width = max_decode_width(config)
         self._max_index_rows = self.max_num_reqs * self._tree_width
         parallel = config.parallel_config
+        # TreeSpecConfig validates the common request, scheduling and parallelism limits.
         self._short_enabled = (
-            self.max_num_reqs <= 8
-            and parallel.tensor_parallel_size == 8
-            and parallel.pipeline_parallel_size == parallel.data_parallel_size == 1
-            and parallel.decode_context_parallel_size == parallel.prefill_context_parallel_size == 1
+            parallel.tensor_parallel_size == 8
+            and parallel.data_parallel_size == 1
             and config.cache_config.cache_dtype == "fp8"
             and config.lora_config is None
-            and not config.scheduler_config.async_scheduling
             and config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
             and not self.full_graph_returns_outputs()
         )
@@ -165,16 +163,12 @@ class AscendTreeDSAModelState(AscendModelState):
     def _short_indices_for_step(self, batch, plan, full, for_capture):
         if not self._short_enabled:
             return None
-        if for_capture:
-            if not self._capturing_short:
+        if not (self._capturing_short if for_capture else short_tree_possible(batch)):
+            return None
+        if full and not for_capture:
+            if batch.tree_target_graph_desc not in self._short_keys:
                 return None
-        else:
-            if not short_tree_possible(batch):
-                return None
-            if full:
-                if batch.tree_target_graph_desc not in self._short_keys:
-                    return None
-                self._short_replay = batch.tree_target_graph_desc
+            self._short_replay = batch.tree_target_graph_desc
         total = batch.num_tokens_after_padding
         # Only one target step is in flight. Graph variants share the
         # largest input buffer; a large eager prefill must not rebind it.
@@ -233,12 +227,14 @@ class AscendTreeDSAModelState(AscendModelState):
         prefills = tuple(bool(x) for x in batch.is_prefilling_np[:count])
         if not padded and not any(n > 1 and not p for n, p in zip(widths, prefills, strict=True)):
             return None
-        if not any(prefills) and widths == (self._tree_width,) * count:
-            key = (count, padded)
-            if key not in self._uniform_rows:
-                self._uniform_rows[key] = index_rows(widths, prefills, padded, self.device, tree_width=self._tree_width)
+        uniform = not any(prefills) and widths == (self._tree_width,) * count
+        key = (count, padded)
+        if uniform and key in self._uniform_rows:
             return self._uniform_rows[key]
-        return index_rows(widths, prefills, padded, self.device, tree_width=self._tree_width)
+        rows = index_rows(widths, prefills, padded, self.device, tree_width=self._tree_width)
+        if uniform:
+            self._uniform_rows[key] = rows
+        return rows
 
     def _selector(self, name, meta, rows, visibility, first_page, *, stable: bool):
         if meta.block_size != PAGE or meta.qli_inputs is None or meta.qli_inputs.config.quant_mode != 1:
@@ -254,15 +250,14 @@ class AscendTreeDSAModelState(AscendModelState):
         plan = fill_index_plan(rows, visibility, meta.seq_lens, meta.block_table, first_page, plan)
         self._plans[key] = plan
         config = meta.qli_inputs.config
-        query_start = F.pad(plan.ends, (1, 0))
         op = DeviceOperator.get_indexer_metadata_op()
         if stable:
             if name not in self._qli_buffers:
                 self._qli_buffers[name] = QLIMetadataBuffers(config, self._max_index_rows)
-            inputs = self._qli_buffers[name].build(key, query_start, plan.lengths, op)
+            inputs = self._qli_buffers[name].build(key, F.pad(plan.ends, (1, 0)), plan.lengths, op)
         else:
             # There are no replay addresses to preserve for eager attention.
-            inputs = QLIMetadata(config, query_start, plan.lengths, config.build(op, query_start, plan.lengths))
+            inputs = get_qli_metadata(None, config, plan.ends, plan.lengths, op)
         return TreeTopKSelector(plan, first_page, inputs)
 
     def prepare_attn(
@@ -339,22 +334,11 @@ class AscendTreeDSAModelState(AscendModelState):
             table = self._mla_tables.get(key)
             if not stable and table is not None and table.shape != (rows.shape[0], meta.block_table.shape[1]):
                 table = None
-            view = TreeSFARows.build(rows, plan, meta.block_table, table)
+            view = TreeSFARows.build(rows, plan, meta.block_table, table, ordered_slots=direct)
             self._mla_tables[key] = view.block_table
-            meta.tree_sfa_rows = view if direct is None else replace(view, ordered_slots=direct)
+            meta.tree_sfa_rows = view
             # The plugin's A5 MIX implementation can merge ordered KV reads
             # when the tree slots are known. Retain the SDK route for the
             # scored Top-K path. Both consume the same per-node page view.
             meta.trim_tree_padding = direct is not None
-        if not (for_capture or input_batch.is_dummy) and input_batch.num_draft_tokens:
-            count = input_batch.num_reqs
-            if (count, full) not in self._reported_widths:
-                logger.info(
-                    "GLM DSA tree verification: %d requests, %d QLI sequences, FULL=%s, QSFA row views=%s",
-                    count,
-                    len(rows),
-                    full,
-                    all(m.tree_sfa_rows is not None for _, m in mla.values()),
-                )
-                self._reported_widths.add((count, full))
         return result
