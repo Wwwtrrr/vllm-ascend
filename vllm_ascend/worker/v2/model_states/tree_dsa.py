@@ -19,9 +19,9 @@ from vllm_ascend.attention.indexer import (
     QLIMetadataBuffers,
 )
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadata
+from vllm_ascend.attention.tree_attention.common_tree import TreeShape
 from vllm_ascend.attention.tree_attention.dsa_layout import (
     PAGE,
-    WIDTH,
     TreeIndexPlan,
     TreeSFARows,
     index_rows,
@@ -77,7 +77,7 @@ class TreeTopKSelector:
 
 @dataclass(frozen=True)
 class ShortIndexGraph(BatchExecutionDescriptor):
-    """Disjoint graph key for the same W16 input and output shapes."""
+    """Disjoint graph key for the same tree input and output shapes."""
 
 
 class AscendTreeDSAModelState(AscendModelState):
@@ -96,13 +96,17 @@ class AscendTreeDSAModelState(AscendModelState):
         # Eight FP32 rows per vocabulary shard occupy 619,520 bytes for
         # GLM-5.3 TP8. Keep prompt-logprob gathers on the small-message path.
         self.model.logits_processor.max_gather_rows = 8
-        self._plans: dict[tuple[str, int], TreeIndexPlan] = {}
+        self._plans: dict[tuple[str, int | None], TreeIndexPlan] = {}
         self._qli_buffers: dict[str, QLIMetadataBuffers] = {}
-        self._mla_tables: dict[tuple[str, int], torch.Tensor] = {}
+        self._mla_tables: dict[tuple[str, int | None], torch.Tensor] = {}
         self._uniform_rows: dict[tuple[int, int], torch.Tensor] = {}
         self._reported_widths: set[tuple[int, bool]] = set()
         self._reported_shards = False
         config = self.vllm_config
+        shape = TreeShape.from_config(config)
+        assert shape is not None
+        self._tree_width = shape.target_verification_width
+        self._max_index_rows = self.max_num_reqs * self._tree_width
         parallel = config.parallel_config
         self._short_enabled = (
             self.max_num_reqs <= 8
@@ -122,7 +126,7 @@ class AscendTreeDSAModelState(AscendModelState):
         self._reported_direct = set()
 
     def capture_tree_index_graphs(self, manager, capture_pass):
-        """Capture one alternative per W16 bucket with the existing graph pool.
+        """Capture one alternative per tree bucket with the existing graph pool.
 
         The first pass retains the original graph for the Top-K boundary and
         long contexts. Keep ordinary dispatch tables and scheduler sizes intact.
@@ -134,7 +138,9 @@ class AscendTreeDSAModelState(AscendModelState):
         keys = {
             d: ShortIndexGraph(**vars(d))
             for d in original.get(CUDAGraphMode.FULL, ())
-            if d.uniform_token_count == WIDTH and d.num_tokens <= 128 and d.num_ubatches == 1
+            if d.uniform_token_count == self._tree_width
+            and d.num_tokens <= self._max_index_rows
+            and d.num_ubatches == 1
         }
         if not keys:
             return
@@ -153,7 +159,7 @@ class AscendTreeDSAModelState(AscendModelState):
         if expected is None:
             return desc
         if desc != expected:
-            raise RuntimeError("W16 short index graph does not match the prepared batch")
+            raise RuntimeError("GLM short index graph does not match the prepared batch")
         return self._short_keys[desc]
 
     def _short_indices_for_step(self, batch, plan, full, for_capture):
@@ -174,9 +180,9 @@ class AscendTreeDSAModelState(AscendModelState):
         # largest input buffer; a large eager prefill must not rebind it.
         if for_capture or full:
             if self._short_indices is None:
-                self._short_indices = plan.ends.new_empty((self.max_num_reqs * WIDTH, 1, 2048))
+                self._short_indices = plan.ends.new_empty((self._max_index_rows, 1, 2048))
             if total > self._short_indices.shape[0]:
-                raise RuntimeError("W16 short index graph exceeds its capture capacity")
+                raise RuntimeError("GLM short index graph exceeds its capture capacity")
             slots = self._short_indices[:total]
         else:
             slots = plan.ends.new_empty((total, 1, 2048))
@@ -211,42 +217,52 @@ class AscendTreeDSAModelState(AscendModelState):
         pairs = tensor_model_parallel_all_gather(local, dim=0)
         return tree_sampler.verify(input_batch, merge_vocab_winners(pairs.view(-1, logits.shape[0], 2)))
 
-    def _rows(self, batch, full: bool, for_capture: bool):
+    def _rows(self, batch, stable: bool, for_capture: bool):
         count = batch.num_reqs
-        padded = batch.num_tokens_after_padding if full or for_capture else 0
+        padded = batch.num_tokens_after_padding if stable else 0
         if for_capture or batch.is_dummy:
             if not padded:
                 return None  # Profile runs have no live tree or decode graph.
             # CANN may reject an empty QLI launch at capture time. Create
             # one query per padded token, sharing the first dummy sequence.
             # Replay refreshes every tensor before any real target execution.
-            dummy = index_rows((1,) * padded, (False,) * padded, padded, self.device)
+            dummy = index_rows((1,) * padded, (False,) * padded, padded, self.device, tree_width=self._tree_width)
             dummy[:, 0] = 0
             return dummy
         widths = tuple(int(x) for x in batch.num_scheduled_tokens[:count])
         prefills = tuple(bool(x) for x in batch.is_prefilling_np[:count])
         if not padded and not any(n > 1 and not p for n, p in zip(widths, prefills, strict=True)):
             return None
-        if not any(prefills) and widths == (WIDTH,) * count:
+        if not any(prefills) and widths == (self._tree_width,) * count:
             key = (count, padded)
             if key not in self._uniform_rows:
-                self._uniform_rows[key] = index_rows(widths, prefills, padded, self.device)
+                self._uniform_rows[key] = index_rows(widths, prefills, padded, self.device, tree_width=self._tree_width)
             return self._uniform_rows[key]
-        return index_rows(widths, prefills, padded, self.device)
+        return index_rows(widths, prefills, padded, self.device, tree_width=self._tree_width)
 
-    def _selector(self, name, meta, rows, visibility, first_page):
+    def _selector(self, name, meta, rows, visibility, first_page, *, stable: bool):
         if meta.block_size != PAGE or meta.qli_inputs is None or meta.qli_inputs.config.quant_mode != 1:
             raise ValueError("Expected A5 FP8 QLI metadata for GLM tree verification")
-        if rows.shape[0] > WIDTH * self.max_num_reqs:
+        if rows.shape[0] > self._max_index_rows:
             raise ValueError("GLM tree verification exceeds its private index page reservation")
-        key = (name, rows.shape[0])
-        plan = fill_index_plan(rows, visibility, meta.seq_lens, meta.block_table, first_page, self._plans.get(key))
+        # Eager row counts vary with truncated trees and mixed prefill. Keep
+        # one reusable table per group so 1M page tables do not accumulate.
+        key = (name, rows.shape[0] if stable else None)
+        plan = self._plans.get(key)
+        if not stable and plan is not None and plan.block_table.shape != (rows.shape[0], meta.block_table.shape[1]):
+            plan = None
+        plan = fill_index_plan(rows, visibility, meta.seq_lens, meta.block_table, first_page, plan)
         self._plans[key] = plan
-        if name not in self._qli_buffers:
-            self._qli_buffers[name] = QLIMetadataBuffers(meta.qli_inputs.config, WIDTH * self.max_num_reqs)
-        inputs = self._qli_buffers[name].build(
-            key, F.pad(plan.ends, (1, 0)), plan.lengths, DeviceOperator.get_indexer_metadata_op()
-        )
+        config = meta.qli_inputs.config
+        query_start = F.pad(plan.ends, (1, 0))
+        op = DeviceOperator.get_indexer_metadata_op()
+        if stable:
+            if name not in self._qli_buffers:
+                self._qli_buffers[name] = QLIMetadataBuffers(config, self._max_index_rows)
+            inputs = self._qli_buffers[name].build(key, query_start, plan.lengths, op)
+        else:
+            # There are no replay addresses to preserve for eager attention.
+            inputs = QLIMetadata(config, query_start, plan.lengths, config.build(op, query_start, plan.lengths))
         return TreeTopKSelector(plan, first_page, inputs)
 
     def prepare_attn(
@@ -274,14 +290,17 @@ class AscendTreeDSAModelState(AscendModelState):
             model_specific_attn_metadata,
         )
         full = cudagraph_mode == CUDAGraphMode.FULL
-        rows = self._rows(input_batch, full, for_capture)
+        # vLLM prepares FULL capture metadata with runtime mode NONE.
+        stable = full or for_capture
+        rows = self._rows(input_batch, stable, for_capture)
         if rows is None or rows.shape[0] == 0:
             return result
         visibility = input_batch.spec_tree_visibility
         if visibility is None:
             if not (for_capture or input_batch.is_dummy):
                 raise RuntimeError("Missing GLM tree layout for verification")
-            visibility = rows.new_zeros((self.max_num_reqs, WIDTH - 1, WIDTH - 1), dtype=torch.bool)
+            budget = self._tree_width - 1
+            visibility = rows.new_zeros((self.max_num_reqs, budget, budget), dtype=torch.bool)
 
         seen = set()
         mla = {}
@@ -294,7 +313,7 @@ class AscendTreeDSAModelState(AscendModelState):
             if not isinstance(meta, AscendSFAIndexerMetadata) or id(meta) in seen:
                 continue
             seen.add(id(meta))
-            selector = self._selector(name, meta, rows, visibility, kv_cache_config.num_blocks)
+            selector = self._selector(name, meta, rows, visibility, kv_cache_config.num_blocks, stable=stable)
             meta.topk_selector = selector
             eligible = eligible and selector.qli_inputs.config.topk == 2048 and not meta.pcp_partitioned
             if plan is None:
@@ -307,17 +326,20 @@ class AscendTreeDSAModelState(AscendModelState):
         if self._capturing_short and direct is None:
             raise RuntimeError("GLM short-index graph capture requires the standard C8 QLI layout")
         if direct is not None and not for_capture and full not in self._reported_direct:
-            logger.info("GLM tree ordered W16 slots active: FULL=%s", full)
+            logger.info("GLM tree ordered W%d slots active: FULL=%s", self._tree_width, full)
             self._reported_direct.add(full)
         for name, meta in mla.values():
-            key = (name, rows.shape[0])
+            key = (name, rows.shape[0] if stable else None)
             if self.vllm_config.cache_config.cache_dtype != "fp8" or meta.pcp_partitioned or meta.block_size != PAGE:
                 meta.trim_tree_padding = True
                 meta.tree_sfa_rows = None
                 continue
             # TND causal length is now prefix + depth + 1 for every node.
             # No sibling or trailing sentinel participates in softmax.
-            view = TreeSFARows.build(rows, plan, meta.block_table, self._mla_tables.get(key))
+            table = self._mla_tables.get(key)
+            if not stable and table is not None and table.shape != (rows.shape[0], meta.block_table.shape[1]):
+                table = None
+            view = TreeSFARows.build(rows, plan, meta.block_table, table)
             self._mla_tables[key] = view.block_table
             meta.tree_sfa_rows = view if direct is None else replace(view, ordered_slots=direct)
             # The plugin's A5 MIX implementation can merge ordered KV reads

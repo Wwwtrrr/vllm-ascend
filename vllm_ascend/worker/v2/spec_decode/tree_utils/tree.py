@@ -25,15 +25,27 @@ def _apply_parents(src, dst, mapping, qsl, cu, positions, visibility, slots: tl.
     depth = tl.zeros((block,), tl.int32)
     if visibility is not None:
         ancestors = tl.zeros((block,), tl.int32)
+        if slots > 32:
+            ancestors_hi = tl.zeros((block,), tl.int32)
     for _ in tl.range(0, count - 1):
         if visibility is not None:
             # Bit zero denotes the implicit root. Only the non-root square is stored.
-            ancestors |= 1 << cur
+            if slots > 32:
+                # Each vector shift stays in [0, 31], including the high word's sign bit.
+                bit = 1 << (cur & 31)
+                ancestors |= tl.where(cur < 32, bit, 0)
+                ancestors_hi |= tl.where(cur >= 32, bit, 0)
+            else:
+                ancestors |= 1 << cur
         depth += (cur > 0).to(tl.int32)
         cur = tl.maximum(tl.gather(parent, cur, 0), 0)
     if visibility is not None:
         col = tl.arange(0, block)
-        visible = (ancestors[:, None] >> col[None, :]) & 1
+        if slots > 32:
+            word = tl.where(col[None, :] < 32, ancestors[:, None], ancestors_hi[:, None])
+            visible = (word >> (col[None, :] & 31)) & 1
+        else:
+            visible = (ancestors[:, None] >> col[None, :]) & 1
         offsets = (row * (slots - 1) + node[:, None] - 1) * (slots - 1) + col[None, :] - 1
         mask = (node[:, None] > 0) & (node[:, None] < slots) & (col[None, :] > 0) & (col[None, :] < slots)
         tl.store(visibility + offsets, visible, mask)
@@ -50,8 +62,8 @@ class AscendSpecTreeInputs:
         self.parents = self.chain.clone()
         self.visibility = None
         if track_visibility:
-            if slots > 32:
-                raise ValueError("Branch visibility requires at most 32 nodes including the root")
+            if slots > 64:
+                raise ValueError("Branch visibility requires at most 64 nodes including the root")
             self.visibility = torch.zeros((rows, slots - 1, slots - 1), dtype=torch.bool, device=parents_by_req.device)
         # TODO(vllm-project/vllm#71940): [PATCH] Drop this assignment when SpecTreeInputs supplies the capture chain.
         input_buffers.spec_tree_chain = self.chain

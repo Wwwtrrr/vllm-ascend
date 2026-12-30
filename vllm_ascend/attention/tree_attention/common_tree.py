@@ -11,11 +11,15 @@ from pydantic import ConfigDict, Field, TypeAdapter, model_validator
 from pydantic_core import ArgsKwargs
 from vllm.exceptions import VLLMValidationError
 
+from vllm_ascend.attention.tree_attention.dsa_layout import TREE_WIDTHS
 from vllm_ascend.config_utils import config
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.sampling_params import SamplingParams
+
+GLM_TREE_BUDGETS = tuple(width - 1 for width in TREE_WIDTHS)
+GLM_CANDIDATE_SIZE = 16
 
 
 @config(config=ConfigDict(frozen=True))
@@ -36,15 +40,15 @@ class TreeSpecConfig:
     def _default_glm_candidate_size(cls, data: Any) -> Any:
         options = data.kwargs if isinstance(data, ArgsKwargs) else data
         if isinstance(options, dict) and options.get("draft_lm_head") is not None and "candidate_size" not in options:
-            options = {**options, "candidate_size": 16}
+            options = {**options, "candidate_size": GLM_CANDIDATE_SIZE}
             return ArgsKwargs(data.args, options) if isinstance(data, ArgsKwargs) else options
         return data
 
     @model_validator(mode="after")
     def _validate_layout(self) -> TreeSpecConfig:
         if self.is_glm:
-            if self.budget != 15 or self.candidate_size != 16:
-                raise ValueError("GLM MegaTree requires budget=15 and candidate_size=16")
+            if self.budget not in GLM_TREE_BUDGETS or self.candidate_size != GLM_CANDIDATE_SIZE:
+                raise ValueError(f"GLM MegaTree requires a budget in {GLM_TREE_BUDGETS} and candidate_size=16")
         elif self.candidate_size != 64:
             raise ValueError("MegaTree requires draft_lm_head for candidate_size=16")
         return self
@@ -84,8 +88,10 @@ class TreeSpecConfig:
         if self.is_glm:
             if "GlmMoeDsaForCausalLM" not in target.architectures:
                 raise ValueError("MegaTree requires a GLM DSA target with draft_lm_head")
-            if spec.num_speculative_tokens != 15:
-                raise ValueError("GLM MegaTree requires num_speculative_tokens=15")
+            # The scorer has 16 candidates per level, independent of the number of target rows.
+            if not spec.num_speculative_tokens or self.budget is None:
+                raise ValueError("GLM MegaTree requires a positive draft depth and a tree budget")
+            TreeShape(spec.num_speculative_tokens, self.budget)
             self._validate_dsa(vllm_config)
         elif "GlmMoeDsaForCausalLM" in target.architectures:
             raise ValueError("GLM MegaTree requires tree_spec_config.draft_lm_head")
@@ -132,8 +138,10 @@ class TreeSpecConfig:
             raise ValueError("GLM MegaTree uses local branch pages and does not support KV transfer")
         if config.parallel_config.tensor_parallel_size != 8:
             raise ValueError("GLM MegaTree requires TP8")
-        if config.scheduler_config.max_num_seqs > 8 or target.max_model_len > 16384:
-            raise ValueError("GLM MegaTree supports up to 8 requests and 16384 tokens")
+        # History uses the engine's paged KV allocation. Only the tail and the branch
+        # need private pages, regardless of the model's configured context length.
+        if config.scheduler_config.max_num_seqs > 8:
+            raise ValueError("GLM MegaTree supports up to 8 requests")
 
     # TODO(vllm-project/vllm#71940): [PATCH] Delegate shared checks to InputProcessor when drafts_trees is set.
     @staticmethod
@@ -185,8 +193,14 @@ class TreeShape:
     draft_node_budget: int
 
     def __post_init__(self) -> None:
-        if self.draft_depth != 15 or self.draft_node_budget != 15:
-            raise ValueError("GLM MegaTree requires draft depth and node budget 15")
+        if self.draft_node_budget not in GLM_TREE_BUDGETS:
+            raise ValueError(f"GLM MegaTree requires a budget in {GLM_TREE_BUDGETS}")
+        if not 1 <= self.draft_depth <= self.draft_node_budget:
+            raise ValueError("GLM MegaTree requires 1 <= num_speculative_tokens <= tree_spec_config.budget")
+        # A single draft level can only expand the root. Two levels already
+        # provide enough candidates for every supported budget.
+        if self.draft_depth == 1 and self.draft_node_budget > GLM_CANDIDATE_SIZE:
+            raise ValueError("GLM MegaTree requires at least two draft levels for budgets above 16")
 
     @property
     def target_verification_width(self) -> int:
@@ -200,7 +214,7 @@ class TreeShape:
             return None
         spec = vllm_config.speculative_config
         if spec is None or spec.num_speculative_tokens is None or tree.budget is None:
-            raise ValueError("GLM MegaTree requires speculative_config with num_speculative_tokens=15")
+            raise ValueError("GLM MegaTree requires a draft depth and a tree budget")
         return cls(draft_depth=spec.num_speculative_tokens, draft_node_budget=tree.budget)
 
 
@@ -213,7 +227,7 @@ def ensure_tree_capture_sizes(vllm_config: VllmConfig) -> None:
 
     compilation = vllm_config.compilation_config
     if compilation.cudagraph_capture_sizes and compilation.cudagraph_mode != CUDAGraphMode.NONE:
-        # Include W16 when reusing an explicit capture list from a different draft.
+        # Include the target width when reusing an explicit list from a different draft.
         # An explicitly configured ceiling and the scheduler limit still apply.
         limit = vllm_config.scheduler_config.max_num_batched_tokens
         if compilation.max_cudagraph_capture_size is not None:
@@ -238,7 +252,7 @@ def max_decode_width(vllm_config: VllmConfig) -> int:
 # TODO(vllm-project/vllm): [PATCH] Remove with TreeScheduler when vLLM handles separate tree budgets.
 def enforce_tree_scheduler(vllm_config: VllmConfig, *, has_scheduler_override: bool = False) -> None:
     tree = get_tree_spec_config(vllm_config)
-    if tree is None or tree.is_glm or tree.budget in (None, vllm_config.num_speculative_tokens):
+    if tree is None or tree.budget in (None, vllm_config.num_speculative_tokens):
         return
     runtime_scheduler = vllm_config.scheduler_config
     tree_schedulers = (

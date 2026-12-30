@@ -638,12 +638,14 @@ Use FA3 with custom mask support and a single pipeline stage without context par
 ### GLM-5.3 DSA
 
 [GLM-5.3 DSA on Ascend 950](../../tutorials/models/GLM5.2.md#glm53-tree) supports
-DFlash2 MegaTree with Model Runner V2. Set `method` to `"dflash"` and
-`num_speculative_tokens` to 15. Omit `tree_spec_config` to keep the standard path.
+DFlash2 MegaTree with Model Runner V2. Set `method` to `"dflash"`.
+Choose a fixed draft depth (`num_speculative_tokens`) no greater than the
+tree budget. Budgets 31 and 63 need at least two levels because the root
+has only 16 candidate children. Omit `tree_spec_config` to keep the standard path.
 
 | Field in `tree_spec_config` | Type | Default | Supported value |
 | --- | --- | --- | --- |
-| `budget` | integer | Required | 15 non-root nodes per request |
+| `budget` | integer | Required | 3, 7, 15, 31 or 63 non-root nodes per request |
 | `candidate_size` | integer | 16 | 16 candidate tokens per position |
 | `draft_lm_head` | string | Required | A local safetensors file with the original BF16 `lm_head.weight` |
 
@@ -651,7 +653,9 @@ Use a ModelSlim QuaRot GLM-5.3 checkpoint with BF16 activations, an FP8
 Top-2048 indexer, a matching DFlash2 draft, and the original unrotated BF16
 `lm_head.weight`. The file must contain the unmodified projection before
 folding the target's final normalization. Set TP8, synchronous scheduling,
-128-token pages, at most eight sequences, and a context limit of 16384.
+128-token pages and at most eight sequences. Size `--max-model-len` for
+the prompt and generated tokens together, within the model's supported
+context and the available KV cache. Long prompts use chunked prefill.
 Set `--attention_config.indexer_kv_dtype fp8` explicitly. The tree path
 requires FP8 at startup and rejects `auto`. Rebuild the Ascend custom
 operators with the plugin to enable the tree-specific sparse attention mode.
@@ -666,8 +670,8 @@ operators with the plugin to enable the tree-specific sparse attention mode.
 }
 ```
 
-Use contiguous rank-256 BF16 transition codebooks. The root and 15
-non-root nodes occupy 16 target rows. Each draft position
+Use contiguous rank-256 BF16 transition codebooks. The root and the
+configured draft nodes occupy `budget + 1` target rows. Each draft position
 contributes 16 candidates. All requests use the unscaled draft logits
 and transition scores. Proposal generation is deterministic for fixed
 hidden states. Only the target samples at positive temperature. The tree

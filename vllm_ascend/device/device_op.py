@@ -47,7 +47,7 @@ ACL_HOST_REG_PINNED = 0x10000000
 INT64_MAX = torch.iinfo(torch.int64).max
 _SFA_MAX_GENERIC_QUERY_GROUP_SIZE = 64
 _SFA_PADDED_QUERY_GROUP_SIZE = 128
-# Private QSFA mode for explicitly padded W16 tree rows. The SDK and
+# Private QSFA mode for explicitly padded tree rows. The SDK and
 # ordinary custom-op calls keep their original sparse mode (0 or 3).
 _QSFA_TREE_CAUSAL_MODE = 16
 

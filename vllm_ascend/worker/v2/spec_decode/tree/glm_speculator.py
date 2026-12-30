@@ -19,9 +19,11 @@ class AscendGlmDFlash2TreeSpeculator(AscendMegaTreeSpeculator):
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         super().__init__(vllm_config, device)
-        if self.draft_tokens.shape != (self.max_num_reqs, self.num_speculative_steps):
-            raise ValueError("Expected a W16 DFlash2 draft token buffer")
-        logger.info("GLM DSA MegaTree W16: deterministic draft, raw scores, target-only sampling")
+        logger.info(
+            "GLM DSA MegaTree W%d with draft depth %d, raw scores and target-only sampling",
+            self.draft_tokens.shape[1] + 1,
+            self.num_speculative_steps,
+        )
 
     def load_draft_model(
         self,
@@ -67,11 +69,10 @@ class AscendGlmDFlash2TreeSpeculator(AscendMegaTreeSpeculator):
         dummy_run: bool,
         num_speculative_tokens: int | None,
     ) -> None:
-        # GLM's commit compacts the accepted query rows before the drafter runs.
-        if num_speculative_tokens not in (None, 0, self.num_speculative_steps):
-            raise ValueError(
-                "Tree speculation requires a fixed draft depth; dynamic speculative token counts are not supported."
-            )
+        # TreeScheduler publishes the number of target nodes. DFlash2 still
+        # computes only num_speculative_steps levels of candidate scores.
+        if num_speculative_tokens not in (None, 0, self._parents.shape[1] - 1):
+            raise ValueError("Tree speculation requires a fixed target node budget")
 
     def _prepare_graph_replay(
         self,

@@ -3,12 +3,39 @@
 
 from types import SimpleNamespace
 
+import pytest
 import torch
 import torch_npu  # noqa: F401
 from vllm.v1.worker.gpu.input_batch import prepare_pos_seq_lens
 
 from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.tree_test_utils import i32
 from vllm_ascend.worker.v2.spec_decode.tree_utils.tree import AscendSpecTreeInputs
+
+
+@pytest.mark.parametrize("width", [4, 8, 16, 32, 64])
+def test_tree_visibility_includes_high_nodes_and_clears_siblings(width):
+    chain = i32([-1, *range(width - 1)]).view(1, width)
+    tree = AscendSpecTreeInputs(chain, SimpleNamespace(), track_visibility=True)
+    start = 2**20
+    batch = SimpleNamespace(
+        num_reqs=1,
+        num_reqs_after_padding=1,
+        num_draft_tokens=width - 1,
+        idx_mapping=torch.tensor([0], dtype=torch.int64, device="npu"),
+        query_start_loc=i32([0, width]),
+        cu_num_logits=i32([0, width]),
+        positions=torch.arange(start, start + width, device="npu"),
+    )
+    tree.apply(batch, dummy_run=False)
+    expected = torch.ones((width - 1, width - 1), dtype=torch.bool).tril()
+    torch.testing.assert_close(batch.spec_tree_visibility[0].cpu(), expected)
+    # Cross the 32-bit boundary on W64, reusing the same visibility buffer.
+    parent = width // 2 - 1
+    chain[0, -1] = parent
+    tree.apply(batch, dummy_run=False)
+    expected[-1, parent:-1] = False
+    torch.testing.assert_close(batch.spec_tree_visibility[0].cpu(), expected)
+    assert batch.positions.cpu().tolist() == [*range(start, start + width - 1), start + parent + 1]
 
 
 def test_mixed_prefill_tree_positions_and_graph_padding():

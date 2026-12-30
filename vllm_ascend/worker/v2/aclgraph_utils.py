@@ -164,7 +164,7 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
 
     def run_fullgraph(self, desc: BatchExecutionDescriptor) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         """Override run_fullgraph to update full graph params in run_fullgraph."""
-        # The same W16 shape may have a second, exact short-index graph.
+        # The same tree shape may have a second, exact short-index graph.
         # Its model state owns dispatch after building this step's tree.
         if self._tree_shape is not None:
             select = getattr(self.model_runner.model_state, "select_tree_index_graph", None)

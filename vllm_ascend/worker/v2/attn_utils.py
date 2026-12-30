@@ -1051,7 +1051,7 @@ def _allocate_kv_cache(
                 # Reserve outside the scheduler's address space. A branch can
                 # touch the partial history page and one continuation page.
                 if example_spec.block_size != 128 or not example_spec.cache_sparse_li_c8:
-                    raise ValueError("GLM W16 requires 128-token C8 indexer pages")
+                    raise ValueError("GLM MegaTree requires 128-token C8 indexer pages")
                 num_blocks += tree.indexer_scratch_blocks(vllm_config.scheduler_config.max_num_seqs)
 
             k_tensor_size = (

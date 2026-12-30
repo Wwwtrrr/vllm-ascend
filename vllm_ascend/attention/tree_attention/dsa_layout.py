@@ -14,31 +14,54 @@ import torch
 
 WIDTH = 16
 PAGE = 128
+TREE_WIDTHS = (4, 8, 16, 32, 64)
+MAX_WIDTH = TREE_WIDTHS[-1]
+MAX_ROWS = 8 * MAX_WIDTH
+MAX_PAGE_COUNT = (1 << 31) // PAGE
 
 
 def index_rows(
-    widths: tuple[int, ...], prefills: tuple[bool, ...], padded_rows: int, device: torch.device
+    widths: tuple[int, ...],
+    prefills: tuple[bool, ...],
+    padded_rows: int,
+    device: torch.device,
+    *,
+    tree_width: int = MAX_WIDTH,
 ) -> torch.Tensor:
     """One TND sequence per tree query, one unexpanded sequence per prefill.
 
     Columns are request index, node (-1 for an ordinary sequence), cumulative
     query end and number of new positions in the original request.
     """
+    if tree_width not in TREE_WIDTHS or not 0 <= padded_rows <= MAX_ROWS:
+        raise ValueError("Invalid GLM tree width or capture row count")
     entries = []
     cursor = 0
     for request, (width, prefill) in enumerate(zip(widths, prefills, strict=True)):
-        if width < 0 or (not prefill and width > WIDTH):
+        if width < 0 or (not prefill and width > tree_width):
             raise ValueError(f"Invalid GLM tree verification width {width}")
         if not prefill and width > 1:
             entries.extend((request, i, cursor + i + 1, width) for i in range(width))
         elif width:
             entries.append((request, -1, cursor + width, width))
         cursor += width
+    if len(entries) > MAX_ROWS:
+        raise ValueError("GLM tree verification exceeds the maximum row count")
     if padded_rows:
         if padded_rows < len(entries):
             raise ValueError("GLM tree capture has fewer slots than active QLI sequences")
         entries.extend([(0, -1, cursor, 0)] * (padded_rows - len(entries)))
     return torch.tensor(entries, device=device, dtype=torch.int32).view(-1, 4)
+
+
+def index_plan_width(visibility: torch.Tensor) -> int:
+    """Infer the root-inclusive width from the rootless visibility matrix."""
+    if visibility.ndim != 3 or visibility.shape[1] != visibility.shape[2]:
+        raise ValueError("Expected a square GLM tree visibility matrix per request")
+    width = visibility.shape[1] + 1
+    if width not in TREE_WIDTHS:
+        raise ValueError(f"Unsupported GLM tree verification width {width}")
+    return width
 
 
 @dataclass
@@ -53,11 +76,10 @@ class TreeIndexPlan:
     path: torch.Tensor
 
     def refresh(self, plan: "TreeIndexPlan") -> None:
-        for field in fields(self):
-            dst = getattr(self, field.name)
-            source = getattr(plan, field.name)
-            if source.shape != dst.shape:
-                raise RuntimeError("GLM tree plan shape changed inside a capture bucket")
+        pairs = [(getattr(self, f.name), getattr(plan, f.name)) for f in fields(self)]
+        if any(source.shape != dst.shape for dst, source in pairs):
+            raise RuntimeError("GLM tree plan shape changed inside a capture bucket")
+        for dst, source in pairs:
             dst.copy_(source)
 
 
@@ -102,10 +124,13 @@ def make_index_plan(
     """Plan bank-to-bank copies once per step, including page-boundary spill.
 
     Complete prefix pages are aliased. Each node gets two private pages for
-    up to 127 history keys and 16 visible nodes. Padded queries have no reads.
+    up to 127 history keys and 64 visible nodes. Padded queries have no reads.
     """
-    if table.ndim != 2 or table.shape[1] == 0 or visibility.shape[1:] != (WIDTH - 1, WIDTH - 1):
-        raise ValueError("Expected a paged GLM indexer and rootless W16 visibility")
+    width = index_plan_width(visibility)
+    if table.ndim != 2 or table.shape[1] == 0:
+        raise ValueError("Expected a paged GLM indexer")
+    if not 0 < first_private <= MAX_PAGE_COUNT - 2 * rows.shape[0]:
+        raise ValueError("GLM private index page addresses must fit in int32 slots")
     owners, node, ends, widths = rows.unbind(-1)
     owners = owners.long()
     device = table.device
@@ -116,17 +141,17 @@ def make_index_plan(
     # are always allocated before children, so increasing IDs are in path order.
     sel = visibility[owners, (node - 1).clamp_min(0).long()] & (node > 0)[:, None]
     visible = torch.cat([active[:, None], sel], dim=1)
-    ids = torch.arange(WIDTH, dtype=torch.int32, device=device)[None, :]
-    path = torch.sort(torch.where(visible, ids, WIDTH).float(), dim=1).values.int()
+    ids = torch.arange(width, dtype=torch.int32, device=device)[None, :]
+    path = torch.sort(torch.where(visible, ids, width).float(), dim=1).values.int()
     path_len = visible.sum(dim=1, dtype=torch.int32)
     base = (seq - widths).clamp_min(0)
     prefix = torch.where(active, base, -1)
     lengths = torch.where(active, base + path_len, torch.where(widths > 0, seq, 0))
 
     tail = base % PAGE
-    off = torch.arange(PAGE + WIDTH, dtype=torch.int32, device=device)[None, :]
+    off = torch.arange(PAGE + width, dtype=torch.int32, device=device)[None, :]
     rank = off - tail[:, None]
-    step = path.gather(1, rank.clamp(0, WIDTH - 1).long())
+    step = path.gather(1, rank.clamp(0, width - 1).long())
     logical = base[:, None] + torch.where(rank < 0, rank, step)
     src_page = original.gather(1, (logical // PAGE).clamp(0, table.shape[1] - 1).long())
     valid = active[:, None] & (rank < path_len[:, None]) & (src_page > 0) & (src_page < first_private)

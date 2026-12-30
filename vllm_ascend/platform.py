@@ -465,7 +465,7 @@ class NPUPlatform(Platform):
     @classmethod
     def apply_config_platform_defaults(cls, vllm_config: VllmConfig) -> None:
         """Apply Ascend-specific defaults."""
-        # Explicit size lists may omit the single-request W16 graph.
+        # Explicit size lists may omit the single-request tree graph.
         ensure_tree_capture_sizes(vllm_config)
 
         if get_current_hardware_profile().supports(HardwareCapability.AUTO_ENABLE_CUSTOM_OPS):

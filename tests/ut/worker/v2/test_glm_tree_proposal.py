@@ -110,15 +110,17 @@ def test_chain_key_rejects_other_proposers_and_ambiguous_tree():
         validate_dflash2_draft_head(config, None)
 
 
-@pytest.mark.parametrize(("num_drafts", "dummy_run"), [(15, False), (0, False), (15, True)])
-def test_glm_proposal_publishes_only_live_draft_parents(num_drafts, dummy_run):
+@pytest.mark.parametrize(("budget", "depth"), [(3, 3), (7, 7), (15, 15), (31, 15), (63, 15)])
+@pytest.mark.parametrize(("skip_drafts", "dummy_run"), [(False, False), (True, False), (False, True)])
+def test_glm_proposal_publishes_only_live_draft_parents(budget, depth, skip_drafts, dummy_run):
     draft = object.__new__(AscendGlmDFlash2TreeSpeculator)
-    draft.num_speculative_steps = 15
-    draft._parents = torch.full((8, 16), -1, dtype=torch.int32)
+    draft.num_speculative_steps = depth
+    num_drafts = 0 if skip_drafts else budget
+    draft._parents = torch.full((8, budget + 1), -1, dtype=torch.int32)
     draft._parents[:2, 1:] = torch.arange(2, dtype=torch.int32)[:, None]
     draft.spec_tree_parents = torch.full_like(draft._parents, -1)
     batch = NS(num_reqs=2, idx_mapping=torch.tensor([5, 1]))
-    tokens = torch.full((2, 15), 31, dtype=torch.int64)
+    tokens = torch.full((2, budget), 31, dtype=torch.int64)
     state = torch.zeros(2)
     with patch.object(AscendDFlashSpeculator, "propose", return_value=tokens):
         result = draft.propose(

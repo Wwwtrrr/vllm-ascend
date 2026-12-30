@@ -12,7 +12,12 @@ import torch
 from vllm.exceptions import VLLMValidationError
 from vllm.sampling_params import SamplingParams
 
-from vllm_ascend.attention.tree_attention.common_tree import TreeShape, get_tree_spec_config
+from vllm_ascend.attention.tree_attention.common_tree import (
+    TreeShape,
+    enforce_tree_scheduler,
+    get_tree_spec_config,
+    max_decode_width,
+)
 
 
 def glm_config():
@@ -57,16 +62,31 @@ def qwen_config():
     return config
 
 
-@pytest.mark.parametrize("batch_size,max_model_len", [(1, 1024), (3, 2048), (5, 8192), (8, 16384)])
-def test_glm_w16_config(batch_size, max_model_len):
+@pytest.mark.parametrize("budget,depth", [(3, 3), (7, 7), (15, 15), (31, 15), (63, 15)])
+@pytest.mark.parametrize("batch_size,max_model_len", [(1, 1024), (3, 2048), (5, 8192), (8, 16384), (8, 2**20 + 128)])
+def test_glm_tree_config(batch_size, max_model_len, budget, depth):
     config = glm_config()
+    config.additional_config["tree_spec_config"]["budget"] = budget
+    config.speculative_config.num_speculative_tokens = config.num_speculative_tokens = depth
+    config.scheduler_config.scheduler_cls = None
     config.scheduler_config.max_num_seqs = batch_size
     config.model_config.max_model_len = max_model_len
     tree = get_tree_spec_config(config)
     assert tree is not None
     tree.validate_runtime(config)
-    assert TreeShape.from_config(config).target_verification_width == 16
-    assert tree.indexer_scratch_blocks(batch_size) == 32 * batch_size
+    assert TreeShape.from_config(config).target_verification_width == budget + 1
+    assert max_decode_width(config) == budget + 1
+    assert tree.indexer_scratch_blocks(batch_size) == 2 * (budget + 1) * batch_size
+    enforce_tree_scheduler(config)
+    scheduler = "vllm_ascend.core.tree_scheduler.TreeScheduler" if budget != depth else None
+    assert config.scheduler_config.scheduler_cls == scheduler
+    assert tree.target_config(config).speculative_config.num_speculative_tokens == budget
+    assert config.speculative_config.num_speculative_tokens == depth
+
+
+def test_glm_tree_sampling_options():
+    config = glm_config()
+    tree = get_tree_spec_config(config)
     for temperature in (0.0, 0.5, 1.0):
         tree.validate_sampling_params(SamplingParams(temperature=temperature))
     for params in (SamplingParams(top_k=16), SamplingParams(top_p=0.9), SamplingParams(logprobs=1)):
@@ -84,7 +104,7 @@ def test_glm_w16_config(batch_size, max_model_len):
         ("tree", "budget", 7),
         ("tree", "budget", 14),
         ("tree", "budget", 16),
-        ("tree", "budget", 31),
+        ("tree", "budget", 64),
         ("tree", "budget", "15"),
         ("tree", "draft_lm_head", ""),
         ("tree", "unknown", 1),
@@ -102,10 +122,9 @@ def test_glm_w16_config(batch_size, max_model_len):
         ("scheduler_config", "async_scheduling", True),
         ("scheduler_config", "max_num_seqs", 9),
         ("parallel_config", "tensor_parallel_size", 4),
-        ("model_config", "max_model_len", 16385),
-        ("model_config", "max_model_len", 1 << 20),
         ("model_config", "architectures", ["Qwen3_5ForConditionalGeneration"]),
-        ("speculative_config", "num_speculative_tokens", 7),
+        ("speculative_config", "num_speculative_tokens", 0),
+        ("speculative_config", "num_speculative_tokens", 16),
     ],
 )
 def test_glm_rejects_incompatible_config(group, key, value):
@@ -115,6 +134,14 @@ def test_glm_rejects_incompatible_config(group, key, value):
     else:
         setattr(getattr(config, group), key, value)
     with pytest.raises(ValueError):
+        get_tree_spec_config(config).validate_runtime(config)
+
+
+def test_glm_rejects_insufficient_lattice():
+    config = glm_config()
+    config.additional_config["tree_spec_config"]["budget"] = 63
+    config.speculative_config.num_speculative_tokens = 1
+    with pytest.raises(ValueError, match="at least two draft levels"):
         get_tree_spec_config(config).validate_runtime(config)
 
 

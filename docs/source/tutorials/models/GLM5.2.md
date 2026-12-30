@@ -6344,7 +6344,7 @@ Select the tab that matches your deployment hardware.
     If Mooncake reports a missing local DP rank on Prefill, see
     [Local DP Rank Compatibility and Troubleshooting](#glm53-a2-rc1-compatibility).
 
-### 5.3 GLM-5.3 DFlash2 MegaTree W16 {: #glm53-tree }
+### 5.3 GLM-5.3 DFlash2 MegaTree {: #glm53-tree }
 
 For GLM-5.3 W4A8C8 on one Ascend 950 TP8 node, use Model Runner V2
 with the [GLM tree configuration](../../user_guide/configuration/additional_config.md#glm-53-dsa).
@@ -6371,9 +6371,27 @@ vllm serve /models/GLM-5.3-W4A8C8-from-MXFP8 \
     --per-request-spec-decode-metrics summary
 ```
 
+The example uses a 16,384-token context. Set the verification budget once
+at startup. Keep 16 candidates per draft position and use capture sizes
+that cover the target width multiplied by the active request count.
+
+| Node budget | Example draft depth (`num_speculative_tokens`) | Target rows for one request | Target rows for eight requests |
+| --- | --- | --- | --- |
+| 3 | 3 | 4 | 32 |
+| 7 | 7 | 8 | 64 |
+| 15 | 15 | 16 | 128 |
+| 31 | 15 | 32 | 256 |
+| 63 | 15 | 64 | 512 |
+
+The model configuration and available KV cache determine the context limit.
+For a 1,048,576-token prompt and 128 generated tokens, the model must allow
+at least 1,048,704 tokens. Check both checkpoints and the engine's KV capacity
+before increasing concurrency. A single-card operator test cannot establish
+the supported context of a TP8 deployment. This path requires colocated
+prefill and decode without context parallelism or KV transfer.
+
 The 2,048-token step limit bounds the prefill communication size.
-Long prompts are processed in chunks and can still use the 16,384-token
-context. For BF16 activations with hidden size 6,144, a 2,048-row
+Long prompts are processed in chunks. For BF16 activations with hidden size 6,144, a 2,048-row
 all-reduce has a payload of 24 MiB per rank.
 
 Check the model list and generate a complete reply before benchmarking.
@@ -6395,6 +6413,12 @@ numeric reference `ref`. Each run needs a new output directory.
 ```bash
 python benchmarks/benchmark_glm_tree_gsm8k.py --inputs inputs.json --output results --concurrency 1 2 4 8
 ```
+
+The client defaults to a budget and draft depth of 15. For other deployments,
+pass the server's `--budget` and `--draft-depth` values to the client. For
+example, use `--budget 63 --draft-depth 15` for a 64-row verifier with
+15 draft levels. The acceptance histogram counts depth, while draft token
+totals count all proposed nodes.
 
 The client excludes warmup, checks streamed prompt IDs, and verifies
 per-request speculative histograms against the dedicated server's counters.
