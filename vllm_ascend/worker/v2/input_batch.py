@@ -107,6 +107,8 @@ class AscendInputBatch(InputBatch):
     spec_tree_parents: torch.Tensor | None = None
     spec_tree_path: torch.Tensor | None = None
     spec_tree_visibility: torch.Tensor | None = None
+    # Set only when input preparation wrote this batch's physical KV slots.
+    tree_slot_mappings: torch.Tensor | None = None
     tree_target_graph_desc: "BatchExecutionDescriptor | None" = None
 
     @classmethod

@@ -60,6 +60,8 @@ from vllm_ascend.worker.v2.spec_decode.dspark import speculator as ascend_dspark
 
 def _make_runner():
     runner = NPUModelRunner.__new__(NPUModelRunner)
+    runner.spec_tree = None
+    runner._fuse_tree_slots = False
     runner.model = torch.nn.Module()
     runner._is_diffusion_gemma = False
     runner.ascend_config = SimpleNamespace(
@@ -3799,6 +3801,33 @@ def test_glm_commit_keeps_sparse_and_indexer_roles_in_mixed_group():
     assert tables["group"].tolist() == [0, 0, 0]
     assert tables["widths"].tolist() == [164, 32, 1]
     assert tables["capacity"].tolist() == [4, 260, 260]
+
+
+def test_tree_precomputed_slots_survive_rope_remapping():
+    runner = _make_runner()
+    slots = torch.tensor([[127, 896, 897]], dtype=torch.int32)
+    batch = SimpleNamespace(
+        positions=torch.tensor([127, 128, 129]),
+        idx_mapping=torch.tensor([1]),
+        num_reqs_after_padding=1,
+        tree_slot_mappings=slots,
+    )
+    runner.req_states = SimpleNamespace(num_computed_tokens=SimpleNamespace(gpu=torch.tensor([0, 127])))
+    tables = (torch.tensor([[0, 7]]),)
+    runner.block_tables = SimpleNamespace(gather_block_tables=Mock(return_value=tables))
+
+    def apply(batch, dummy_run):
+        batch.positions[2] = batch.positions[1]
+
+    runner.spec_tree = SimpleNamespace(apply=apply)
+    with patch("vllm_ascend.worker.v2.model_runner.update_cos_sin") as rope:
+        gathered, mapped = runner.prepare_attn(batch)
+    assert gathered is tables and mapped is slots
+    assert mapped.tolist() == [[127, 896, 897]]
+    assert rope.call_args.args[0].tolist() == [127, 128, 128]
+    runner.block_tables.gather_block_tables.assert_called_once_with(
+        batch.idx_mapping, num_reqs_padded=1, num_computed_tokens=runner.req_states.num_computed_tokens.gpu
+    )
 
 
 def test_tree_resets_parents_only_for_readmitted_slots():

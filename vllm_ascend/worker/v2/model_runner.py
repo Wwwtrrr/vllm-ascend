@@ -38,6 +38,7 @@ from vllm.distributed.utils import get_distributed_timeout_or_none
 from vllm.logger import logger
 from vllm.model_executor.offloader.base import set_offloader
 from vllm.sequence import IntermediateTensors
+from vllm.triton_utils import triton
 from vllm.utils.torch_utils import async_tensor_h2d as async_copy_to_gpu
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.core.sched.output import SchedulerOutput
@@ -121,6 +122,11 @@ from vllm_ascend.observability.runtime_guard.hooks import (
 from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProcessor
 from vllm_ascend.ops.rotary_embedding import set_cos_and_sin, update_cos_sin
 from vllm_ascend.ops.tilelang import HAS_TILELANG
+from vllm_ascend.ops.triton.spec_decode.tree.input_prep import (
+    fused_linear_spec_prep,
+    prepare_linear_decode_inputs,
+    slot_layout,
+)
 from vllm_ascend.utils import (
     create_hccl_pg_options,
     enable_sfa_dcp_replicated_indexer,
@@ -145,6 +151,7 @@ from vllm_ascend.worker.v2.attn_utils import (
     get_kv_cache_layer_configs,
     initialize_kernel_block_table_buffers,
 )
+from vllm_ascend.worker.v2.block_table import AscendBlockTables
 from vllm_ascend.worker.v2.eplb import AscendEPLBController
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers, mamba_prefill_checkpoint_fields
 from vllm_ascend.worker.v2.kv_connector import MambaCopyKVConnector, needs_mamba_state_copy_after_load
@@ -205,6 +212,8 @@ class NPUModelRunner(GPUModelRunner):
 
     # The base runner initializes this using self.pcp_manager_cls.
     pcp_manager: AscendPCPManager | None
+    # patch_block_table replaces the upstream class for the standard Ascend worker.
+    block_tables: AscendBlockTables
 
     execute_model_state: ExecuteModelState | None
     attn_groups: list[list["AttentionGroup"]]
@@ -310,6 +319,7 @@ class NPUModelRunner(GPUModelRunner):
 
         # TODO(vllm-project/vllm#71940): [PATCH] Remove this field once GPUModelRunner owns spec_tree.
         self.spec_tree: AscendSpecTreeInputs | None = None
+        self._fuse_tree_slots = False
         self.speculator: Any
         if self.speculator is not None:
             # vLLM already constructed the speculator with this request state.
@@ -686,6 +696,21 @@ class NPUModelRunner(GPUModelRunner):
 
         registry = getattr(self, "jit_warmup_registry", None)
         with registry.activate() if registry is not None else nullcontext():
+            # Group count and slot-buffer capacity are final only after KV allocation.
+            if self.spec_tree is not None and self.spec_tree.visibility is not None:
+                block_t = triton.next_power_of_2(self.decode_query_len)
+                self._fuse_tree_slots = (
+                    self.pcp_manager is None
+                    and isinstance(self.block_tables, AscendBlockTables)
+                    and self.block_tables.supports_tree_slot_fusion(block_t)
+                )
+                fused_linear_spec_prep.register_warmup(
+                    draft_tokens_stride=self.req_states.draft_tokens.stride(0),
+                    max_num_reqs=self.input_buffers.seq_lens.shape[0],
+                    num_new_sampled_tokens=self.model_state.num_new_sampled_tokens_per_step,
+                    block_t=block_t,
+                    slot_layout=slot_layout(self.block_tables if self._fuse_tree_slots else None),
+                )
             initialize_kda_state_copy(
                 self.vllm_config.compilation_config.static_forward_context,
                 self.vllm_config.scheduler_config.max_num_seqs,
@@ -1285,7 +1310,15 @@ class NPUModelRunner(GPUModelRunner):
             query_start_loc = self.input_buffers.query_start_loc
             async_copy_to_gpu(query_start_loc_np, out=query_start_loc)
 
-        if num_draft_tokens_per_req is not None:
+        # Only live sparse tree decode rows own request-state slots. Mixed
+        # prefill and dummy runs retain their existing preparation and padding.
+        use_fused_spec_prep = (
+            self.spec_tree is not None
+            and self.spec_tree.visibility is not None
+            and total_num_draft_tokens > 0
+            and not batch_req_state.has_prefill
+        )
+        if num_draft_tokens_per_req is not None and not use_fused_spec_prep:
             expanded_idx_mapping, expanded_local_pos = expand_idx_mapping(
                 idx_mapping, total_num_logits, cu_num_logits, self.decode_query_len
             )
@@ -1309,14 +1342,34 @@ class NPUModelRunner(GPUModelRunner):
                 self.req_states.num_computed_tokens.gpu,
             )
 
-        # Prepare positions and seq_lens.
-        prepare_pos_seq_lens(
-            idx_mapping,
-            query_start_loc,
-            self.req_states.num_computed_tokens.gpu,
-            self.input_buffers.positions,
-            self.input_buffers.seq_lens,
-        )
+        tree_slot_mappings = None
+        if use_fused_spec_prep:
+            expanded_idx_mapping, expanded_local_pos, logits_indices = prepare_linear_decode_inputs(
+                idx_mapping,
+                cu_num_logits,
+                query_start_loc,
+                self.req_states.num_computed_tokens.gpu,
+                self.req_states.prefill_len.gpu,
+                self.req_states.last_sampled_tokens,
+                self.req_states.draft_tokens,
+                self.input_buffers.positions,
+                self.input_buffers.seq_lens,
+                self.input_buffers.input_ids,
+                total_num_logits,
+                self.model_state.num_new_sampled_tokens_per_step,
+                triton.next_power_of_2(self.decode_query_len),
+                slot_tables=self.block_tables if self._fuse_tree_slots else None,
+            )
+            if self._fuse_tree_slots:
+                tree_slot_mappings = self.block_tables._get_slot_mapping_view(num_tokens_after_padding)
+        else:
+            prepare_pos_seq_lens(
+                idx_mapping,
+                query_start_loc,
+                self.req_states.num_computed_tokens.gpu,
+                self.input_buffers.positions,
+                self.input_buffers.seq_lens,
+            )
         seq_lens = self.input_buffers.seq_lens[:num_reqs_padded]
         if adaptive_verification_active and self.use_fia:
             self.input_buffers.seq_lens_np[:num_reqs] = seq_lens[:num_reqs].cpu().numpy()
@@ -1330,18 +1383,19 @@ class NPUModelRunner(GPUModelRunner):
 
         # Some input token ids are directly read from the last sampled tokens
         # and draft tokens. Also, get the logits indices to sample tokens from.
-        logits_indices = combine_sampled_and_draft_tokens(
-            self.input_buffers.input_ids,
-            idx_mapping,
-            self.req_states.last_sampled_tokens,
-            query_start_loc,
-            seq_lens,
-            self.req_states.prefill_len.gpu,
-            self.req_states.draft_tokens,
-            cu_num_logits,
-            total_num_logits,
-            self.model_state.num_new_sampled_tokens_per_step,
-        )
+        if not use_fused_spec_prep:
+            logits_indices = combine_sampled_and_draft_tokens(
+                self.input_buffers.input_ids,
+                idx_mapping,
+                self.req_states.last_sampled_tokens,
+                query_start_loc,
+                seq_lens,
+                self.req_states.prefill_len.gpu,
+                self.req_states.draft_tokens,
+                cu_num_logits,
+                total_num_logits,
+                self.model_state.num_new_sampled_tokens_per_step,
+            )
 
         # CPU upper bound on seq_lens (num_computed_tokens + num_scheduled_tokens).
         # Added by vLLM PR #40654 to avoid GPU->CPU sync for seq_lens.
@@ -1402,6 +1456,7 @@ class NPUModelRunner(GPUModelRunner):
             seq_lens_np=self.input_buffers.seq_lens_np,
             attn_state=attn_state,
             tree_target_graph_desc=batch_desc,
+            tree_slot_mappings=tree_slot_mappings,
             **mamba_prefill_checkpoint_fields(scheduler_output, req_ids),
         )
         # vLLM main (#57980) dropped the module-level maybe_partition_pcp_batch
@@ -1428,7 +1483,18 @@ class NPUModelRunner(GPUModelRunner):
         # Siblings share a RoPE position but need distinct KV slots. Apply any
         # tree position remapping first, then update RoPE exactly once from the
         # final positions for both tree and non-tree batches.
-        result = super().prepare_attn(input_batch)
+        slots = getattr(input_batch, "tree_slot_mappings", None)
+        if slots is None:
+            result = super().prepare_attn(input_batch)
+        else:
+            # TODO(vllm-project/vllm#71940): Remove this split when prepare_attn
+            # accepts precomputed slots. The forward still needs gathered rows.
+            tables = self.block_tables.gather_block_tables(
+                input_batch.idx_mapping,
+                num_reqs_padded=input_batch.num_reqs_after_padding,
+                num_computed_tokens=self.req_states.num_computed_tokens.gpu,
+            )
+            result = tables, slots
         # TODO(vllm-project/vllm#71940): [PATCH] Drop apply once execute_model does it. Update RoPE after remapping.
         if self.spec_tree is not None:
             self.spec_tree.apply(input_batch, dummy_run=False)
