@@ -29,6 +29,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
+    HiddenStateCacheSpec,
     KVCacheConfig,
     KVCacheSpec,
     MambaSpec,
@@ -432,7 +433,8 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         layer_pairs_by_pp_rank: dict[int, list[tuple[int, int]]] = {}
         matched_local_layer_indices: set[int] = set()
         # Local spec and remote sequence layout -> topology-derived candidate
-        # groups before the per-layer KVPP owner filter.
+        # groups before the per-layer KVPP owner filter. The spec index also
+        # distinguishes replicated and TP-sharded caches with identical shapes.
         raw_tp_rank_groups_by_spec: dict[tuple[int, int, tuple[int, ...]], list[list[int]]] = {}
 
         for remote_pp_rank, pp_metadata in sorted(remote_metadata.metadata_by_pp_rank.items()):
@@ -529,6 +531,20 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                 remote_pcp_size,
                 remote_tp_size,
             )
+
+        if isinstance(spec, HiddenStateCacheSpec) and not getattr(spec, "tp_replicated", True):
+            # These opaque pages contain one rank's shard. MLA's replica
+            # selection would silently substitute another rank's contents.
+            if (
+                self.tp_size != remote_tp_size
+                or self.pcp_size != 1
+                or remote_pcp_size != 1
+                or self.dcp_size != 1
+                or remote_dcp_size != 1
+                or remote_metadata.layer_dcp_sizes[remote_layer_index] != 1
+            ):
+                raise ValueError("Mooncake TP-sharded hidden-state caches require equal P/D TP and PCP=DCP=1")
+            return [[self.tp_rank]]
 
         is_circular = self._is_circular_layer(local_layer_index)
         local_dcp_size, remote_dcp_size = self._get_attention_dcp_sizes(
@@ -865,6 +881,23 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                         remote_metadata.indexer_replication_sizes[remote_layer_index],
                         include_last_prompt_token=self.kv_cache_config.kv_cache_groups[group_index].host_resident,
                     )
+                    if isinstance(spec, HiddenStateCacheSpec) and not getattr(spec, "tp_replicated", True):
+                        # Full attention clips to the shorter page list. Check
+                        # the actual mapping covers the entire external prefix,
+                        # excluding tokens the consumer will recompute.
+                        start = request_metadata.num_computed_tokens
+                        end = start + request_metadata.num_external_tokens
+                        size = self.layer_block_sizes[local_layer_index] // self.block_size_scales[local_layer_index][0]
+                        required = cdiv(end, size) - start // size
+                        ((rank, local_ids, remote_ids),) = transfer_block_ids
+                        if (
+                            rank != self.tp_rank
+                            or end > request_metadata.remote_num_prompt_tokens
+                            or len(remote_ids) < required
+                            or min(local_ids, default=0) <= 0
+                            or min(remote_ids, default=0) <= 0
+                        ):
+                            raise ValueError(f"Missing TP-sharded hidden-state prefix for request {request_id!r}")
                     request_block_ids_by_spec[cache_key] = transfer_block_ids
 
                 for remote_worker_rank, local_block_ids, remote_block_ids in transfer_block_ids:

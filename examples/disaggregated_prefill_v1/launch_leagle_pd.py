@@ -39,6 +39,7 @@ import json
 import os
 import shlex
 import sys
+from dataclasses import dataclass
 
 from launch_single_node_pd import DEFAULT_PROXY_SCRIPT, EngineConfig
 
@@ -50,12 +51,17 @@ DECODE_PORT = 8200
 PROXY_PORT = 9000
 
 
+@dataclass
 class LeagleEngineConfig(EngineConfig):
+    leagle_transfer_draft_kv: bool = True
+
     def build_kv_transfer_config(self) -> str:
         config = json.loads(super().build_kv_transfer_config())
         config.update(kv_buffer_device="npu", kv_port=int(self.kv_port), kv_load_failure_policy="fail")
         # The ordinary proxy sends prefill first, then decode pulls the pages.
-        config["kv_connector_extra_config"]["use_layerwise"] = False
+        config["kv_connector_extra_config"].update(
+            use_layerwise=False, leagle_transfer_draft_kv=self.leagle_transfer_draft_kv
+        )
         return json.dumps(config)
 
 
@@ -77,6 +83,7 @@ def engine_command(args: argparse.Namespace, role: str) -> tuple[list[str], dict
         max_num_seqs=args.max_num_seqs,
         trust_remote_code=False,
         enable_prefix_caching=False,
+        leagle_transfer_draft_kv=not args.projected_prefix,
         compilation_config=json.dumps({"cudagraph_mode": "FULL_DECODE_ONLY"}) if graph else None,
     )
     spec = {
@@ -138,6 +145,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-num-batched-tokens", type=int, default=4096)
     parser.add_argument("--max-num-seqs", type=int, default=1)
     parser.add_argument("--decode-graph", action="store_true", help="Use FULL_DECODE_ONLY on the decoder")
+    parser.add_argument(
+        "--projected-prefix",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Transfer projected hidden states and rebuild draft KV on decode. Default transfers draft KV directly. "
+        "Use the same mode for prefill and decode.",
+    )
     args = parser.parse_args()
     if args.role == "proxy":
         return args

@@ -25,6 +25,8 @@ def adapter(monkeypatch):
     upstream = ModuleType(_SPECULATOR_MODULE)
 
     class LEagleSpeculator:
+        supports_rank_local_pd = False
+
         def __init__(self, config, device):
             self.config, self.device = config, device
             self.full_draft = True
@@ -79,12 +81,20 @@ def test_leagle_pd_requires_symmetric_real_pull(adapter, role):
         (transfer, "kv_connector_extra_config", dict(extra, decode={"tp_size": 1})),
         (transfer, "kv_connector_extra_config", dict(extra, use_layerwise=True)),
         (transfer, "kv_connector_extra_config", dict(extra, local_decode_benchmark=True)),
+        (transfer, "kv_connector_extra_config", dict(extra, leagle_transfer_draft_kv="false")),
     ):
         original = getattr(obj, key)
         setattr(obj, key, value)
         with pytest.raises(ValueError, match="LEAGLE PD"):
             validate(config)
         setattr(obj, key, original)
+
+    # A mismatched vLLM would silently publish the older projected features.
+    del adapter.LEagleSpeculator.supports_rank_local_pd
+    with pytest.raises(ValueError, match="matching vLLM"):
+        validate(config)
+    extra["leagle_transfer_draft_kv"] = False
+    validate(config)
 
 
 @pytest.mark.parametrize("width", [32, 64, 96, 128, 256])
