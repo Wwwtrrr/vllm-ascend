@@ -6,11 +6,10 @@ import torch
 import torch_npu  # noqa: F401
 
 from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.tree_test_utils import (
-    assert_tree_row,
-    empty_layout,
+    empty_tree,
     reference_tree,
 )
-from vllm_ascend.ops.triton.spec_decode.tree.mega_tree import build_dflash2_tree_layout
+from vllm_ascend.ops.triton.spec_decode.tree.mega_tree import build_dflash2_tree
 
 
 @pytest.mark.parametrize(
@@ -32,15 +31,19 @@ def test_dflash2_transition_scores_and_expansion(batch, budget, candidates):
     pred = factors(vocab, rank)
     succ = factors(vocab, rank)
     hidden = factors(batch, depth, rank)
-    layout = build_dflash2_tree_layout(
+    output_tokens, output_parents = empty_tree(batch, budget)
+    build_dflash2_tree(
         ids.npu(),
         unary.npu(),
         hidden.npu(),
         roots.npu(),
         pred.npu(),
         succ.npu(),
-        empty_layout(batch, budget),
+        output_tokens,
+        output_parents,
     )
+    tokens = output_tokens.cpu().tolist()
+    parents = output_parents.cpu().tolist()
     for row in range(batch):
         # Independently gather the root or previous level's candidates. Score
         # every edge on CPU, then expand the full sorted rows with a heap.
@@ -51,6 +54,8 @@ def test_dflash2_transition_scores_and_expansion(batch, budget, candidates):
         logits = unary[row, :, None, :]
         scores = (logits + correction).log_softmax(-1)
         values, slots = scores.sort(descending=True)
-        expected = reference_tree(ids[row].tolist(), values.tolist(), slots.tolist(), budget, candidates)
-        assert_tree_row(layout, row, expected)
-    assert layout.num_nodes.cpu().tolist() == [budget] * batch
+        expected_tokens, expected_parents = reference_tree(
+            ids[row].tolist(), values.tolist(), slots.tolist(), budget, candidates
+        )
+        assert tokens[row] == expected_tokens
+        assert parents[row] == expected_parents

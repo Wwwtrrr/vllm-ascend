@@ -3801,42 +3801,21 @@ def test_glm_commit_keeps_sparse_and_indexer_roles_in_mixed_group():
     assert tables["capacity"].tolist() == [4, 260, 260]
 
 
-def test_glm_tree_reuses_request_tokens_and_resets_only_readmitted_slots():
-    from vllm_ascend.attention.tree_attention.common_tree import TreeShape
-    from vllm_ascend.worker.v2.tree_spec_manager import AscendTreeSpecManager
+def test_tree_resets_parents_only_for_readmitted_slots():
+    from vllm_ascend.worker.v2.spec_decode.tree_utils.tree import AscendSpecTreeInputs
 
     runner = NPUModelRunner.__new__(NPUModelRunner)
-    runner.max_num_reqs = 2
-    tokens = torch.arange(30).view(2, 15)
-    runner.req_states = SimpleNamespace(draft_tokens=tokens, req_id_to_index={"kept": 0})
-    shape = TreeShape(15, 15)
-    manager = AscendTreeSpecManager(runner, shape)
-    runner.tree_spec_manager = manager
-    layout = manager.tree_layout
-    assert layout.tokens is tokens
-    layout.num_nodes.fill_(15)
-    layout.visibility.fill_(True)
-    layout.depths.fill_(2)
-    layout.parents.fill_(1)
-    layout.first_child.fill_(1)
-    layout.next_sibling.fill_(2)
+    runner.req_states = SimpleNamespace(req_id_to_index={"kept": 0})
+    parents = torch.tensor([[-1, 0, 0, 1], [-1, 0, 0, 2]], dtype=torch.int32)
+    runner.spec_tree = AscendSpecTreeInputs(parents, SimpleNamespace(), track_visibility=True)
     output = SimpleNamespace(scheduled_new_reqs=[SimpleNamespace(req_id="resumed")])
 
     def admit(scheduler_output):
         runner.req_states.req_id_to_index[scheduler_output.scheduled_new_reqs[0].req_id] = 1
-        tokens[1].zero_()
 
     with patch.object(GPUModelRunner, "add_requests", side_effect=admit):
         runner.add_requests(output)
-    assert layout.num_nodes.tolist() == [15, 0]
-    assert layout.visibility[0].all() and not layout.visibility[1].any()
-    assert layout.depths[0].eq(2).all() and not layout.depths[1].any()
-    for links in (layout.parents, layout.first_child, layout.next_sibling):
-        assert links[0].ge(1).all() and links[1].eq(-1).all()
-    assert layout.gather(torch.tensor([1, 0])).tokens[1].tolist() == list(range(15))
-    runner.req_states.draft_tokens = tokens[:, :7]
-    with pytest.raises(ValueError, match="draft node"):
-        AscendTreeSpecManager(runner, shape)
+    assert parents.tolist() == [[-1, 0, 0, 1], [-1, 0, 1, 2]]
 
 
 @pytest.mark.parametrize("additional_config", [{}, {"dflash2_draft_lm_head": "head.safetensors"}])
@@ -3854,7 +3833,7 @@ def test_linear_dflash2_keeps_target_logits_and_upstream_sampling(additional_con
     runner.model.logits_processor = processor
     with patch.object(GPUModelRunner, "load_model"):
         runner.load_model()
-    assert runner.tree_spec_manager is None
+    assert runner.tree_commit is None
     assert runner.model.logits_processor is processor
     assert processor.max_gather_rows is None
     batch = SimpleNamespace(positions=torch.arange(4))

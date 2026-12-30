@@ -88,14 +88,17 @@ class AscendMambaCommit:
 # TODO(vllm-project/vllm#71962): [PATCH] Reuse _gather_accepted_rows once it handles batched positions and aux states.
 def compact_draft_inputs(batch, path, hidden, aux):
     """Gather accepted target rows in path order, leaving prefill untouched."""
-    tokens = torch.arange(batch.num_tokens, device=path.device)
+    # Eager outputs can omit trailing padding. Gather only rows present in
+    # every view so that hidden states and their positions stay aligned.
+    tensors = [t for t in (hidden, *(aux or []), batch.positions) if t is not None]
+    num_tokens = min(batch.num_tokens, *(t.shape[0] for t in tensors))
+    tokens = torch.arange(num_tokens, device=path.device)
     starts = batch.query_start_loc[: batch.num_reqs + 1]
     rows = torch.bucketize(tokens, starts[1:].long(), right=True)
     depth = tokens - starts[rows]
     node = path[rows, depth.clamp_max(path.shape[1] - 1)]
     source = torch.where((depth < path.shape[1]) & (node > 0), starts[rows] + node, tokens)
-    for tensor in [hidden, *(aux or [])]:
-        if tensor is not None:
-            tensor[: batch.num_tokens].copy_(tensor.index_select(0, source))
-    positions = batch.positions
-    positions[: batch.num_tokens].copy_(positions.index_select(0, source))
+    if num_tokens < batch.num_tokens:
+        source = torch.where(source < num_tokens, source, tokens)
+    for tensor in tensors:
+        tensor[:num_tokens].copy_(tensor.index_select(0, source))

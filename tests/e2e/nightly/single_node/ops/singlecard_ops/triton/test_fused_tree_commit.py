@@ -11,7 +11,6 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.kv_cache_interface import KVCacheGroup, ManagerConfig, MLAAttentionSpec, SparseCacheRole
 
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
-from vllm_ascend.worker.v2.spec_decode.tree.layout import TreeAcceptance
 from vllm_ascend.worker.v2.tree_spec_manager import TreeCommitCoordinator
 
 
@@ -73,7 +72,7 @@ def test_glm_commit_keeps_packed_bytes_and_skips_inactive_rows(graph, monkeypatc
     if not graph:
         main, extra = hidden.npu(), aux.npu()
     old_move = MagicMock(side_effect=AssertionError("packed GLM must use the fused commit"))
-    monkeypatch.setattr(committer, "_compact_queries_eager", old_move)
+    monkeypatch.setattr("vllm_ascend.worker.v2.tree_spec_manager.compact_draft_inputs", old_move)
     positions = torch.tensor([126] + [999] * 15 + list(range(80, 96)), dtype=torch.int64)
     batch = SimpleNamespace(
         tree_target_graph_desc=SimpleNamespace(cg_mode=CUDAGraphMode.FULL) if graph else None,
@@ -82,19 +81,13 @@ def test_glm_commit_keeps_packed_bytes_and_skips_inactive_rows(graph, monkeypatc
         positions=positions.npu(),
     )
     accepted = [2, 4, 7, 15]
-    path = npu([accepted + [-1] * 11] * 2, torch.int64)
-    committer.commit(
-        npu([1, 0]),
-        TreeAcceptance(
-            path_node_ids=path,
-            num_sampled=npu([5, 0]),
-            last_accepted_node_id=npu([15, 0], torch.int64),
-            active=npu([True, False], torch.bool),
-        ),
-        input_batch=batch,
-        hidden_states=main if not graph else None,
-        aux_hidden_states=[extra] if not graph else None,
+    batch.idx_mapping = npu([1, 0])
+    batch.spec_tree_path = npu([[0, *accepted] + [-1] * 11, [-1] * 16])
+    step = SimpleNamespace(
+        input_batch=batch, hidden_states=main if not graph else None, aux_hidden_states=[extra] if not graph else None
     )
+    with committer.sampling(step):
+        committer.commit(batch)
     old_move.assert_not_called()
     if not graph:
         assert torch.equal(hidden, graph_main.cpu())

@@ -7,8 +7,10 @@ prepare independent causal inputs for the CANN FP8 lightning indexer (QLI).
 One plan per cache group serves every index-refresh layer in a target step.
 A tree of width 16 produces up to 16 separate queries. Prefills remain intact.
 
-1. Pack the root and visible nodes by increasing node ID. Parents precede
-   children. Only complete prefix pages can be shared directly.
+1. [AscendSpecTreeInputs.apply](../../../worker/v2/spec_decode/tree_utils/tree.py)
+   derives visibility from the proposal parent table. Pack the root and
+   visible nodes in increasing node order, with parents before children.
+   Only complete prefix pages can be shared directly.
 2. For prefix length `L`, copy its final `L % 128` keys followed by the path.
    Each query owns two scratch pages outside the scheduler's allocation.
    One program per QLI sequence copies the contiguous tail in one masked

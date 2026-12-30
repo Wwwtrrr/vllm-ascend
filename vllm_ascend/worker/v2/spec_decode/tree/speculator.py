@@ -15,8 +15,8 @@ from vllm_ascend.worker.v2.spec_decode.tree.head import MegaTreeHead
 from vllm_ascend.worker.v2.spec_decode.tree_utils.commit import compact_draft_inputs
 
 
-class AscendDFlash2TreeSpeculator(DFlash2Speculator, AscendDFlashSpeculator):
-    """DFlash2 with the MegaTree head and vLLM tree state hooks."""
+class AscendMegaTreeSpeculator(AscendDFlashSpeculator):
+    """Share the DFlash2 proposal and parent buffers across tree backends."""
 
     _speculator_name = "DFlash2Tree"
     draft_tokens: torch.Tensor
@@ -53,6 +53,16 @@ class AscendDFlash2TreeSpeculator(DFlash2Speculator, AscendDFlashSpeculator):
         if attn_metadata is not None and self.supports_decode_metadata_update:
             self._update_draft_decode_metadata(attn_metadata, num_reqs)
 
+    def _prepare_tree_proposal(
+        self,
+        input_batch: InputBatch,
+        last_hidden_states: torch.Tensor,
+        aux_hidden_states: list[torch.Tensor] | None,
+        dummy_run: bool,
+        num_speculative_tokens: int | None,
+    ) -> None:
+        raise NotImplementedError
+
     # TODO(vllm-project/vllm#71962): [PATCH] Share LiteTree proposal hooks once they handle batched DFlash2 compaction.
     def propose(
         self,
@@ -74,10 +84,9 @@ class AscendDFlash2TreeSpeculator(DFlash2Speculator, AscendDFlashSpeculator):
         is_profile: bool = False,
         num_speculative_tokens: int | None = None,
     ) -> torch.Tensor:
-        # DFlash consumes a contiguous context prefix, even for a non-linear accepted path.
-        path = None if dummy_run else self.model_state.tree.path
-        if path is not None:
-            compact_draft_inputs(input_batch, path, last_hidden_states, aux_hidden_states)
+        self._prepare_tree_proposal(
+            input_batch, last_hidden_states, aux_hidden_states, dummy_run, num_speculative_tokens
+        )
         tokens = super().propose(
             input_batch,
             attn_metadata,
@@ -139,3 +148,22 @@ class AscendDFlash2TreeSpeculator(DFlash2Speculator, AscendDFlashSpeculator):
             self._parents[:num_reqs],
             self.draft_tokens[:num_reqs],
         )
+
+
+# Keep DFlash2Speculator ahead of the Ascend adapter in the MRO. It owns
+# the hybrid path's model initialization and proposal setup.
+class AscendDFlash2TreeSpeculator(AscendMegaTreeSpeculator, DFlash2Speculator, AscendDFlashSpeculator):
+    """MegaTree on the hybrid model, retaining DFlash2's upstream hooks."""
+
+    def _prepare_tree_proposal(
+        self,
+        input_batch: InputBatch,
+        last_hidden_states: torch.Tensor,
+        aux_hidden_states: list[torch.Tensor] | None,
+        dummy_run: bool,
+        num_speculative_tokens: int | None,
+    ) -> None:
+        # DFlash consumes a contiguous context prefix, even for a non-linear accepted path.
+        path = None if dummy_run else self.model_state.tree.path
+        if path is not None:
+            compact_draft_inputs(input_batch, path, last_hidden_states, aux_hidden_states)

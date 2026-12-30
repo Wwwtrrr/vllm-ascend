@@ -35,7 +35,7 @@ from vllm_ascend.ops.triton.spec_decode.tree.dsa_tree import (
     stage_index_keys_,
 )
 from vllm_ascend.worker.v2.model_states.default import AscendModelState
-from vllm_ascend.worker.v2.model_states.tree_sampling import TreeSamplingMixin
+from vllm_ascend.worker.v2.tree_spec_manager import TreeCommitCoordinator
 
 
 @dataclass
@@ -80,10 +80,16 @@ class ShortIndexGraph(BatchExecutionDescriptor):
     """Disjoint graph key for the same W16 input and output shapes."""
 
 
-class AscendTreeDSAModelState(TreeSamplingMixin, AscendModelState):
+class AscendTreeDSAModelState(AscendModelState):
     """Keep standard RoPE and KV writes with branch-aware sparse selection and attention."""
 
+    requires_tree_visibility = True
     supports_sharded_verify = True
+    tree_commit: TreeCommitCoordinator
+
+    def commit_tree_step(self, input_batch, num_sampled):
+        """Commit the accepted sparse cache rows before vLLM advances the KV cursor."""
+        self.tree_commit.commit(input_batch)
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -176,8 +182,11 @@ class AscendTreeDSAModelState(TreeSamplingMixin, AscendModelState):
             slots = plan.ends.new_empty((total, 1, 2048))
         return short_tree_topk_(slots, plan)
 
-    def sample_sharded_verify(self, hidden_states, input_batch, sampler):
+    def sample_sharded_verify(self, hidden_states, input_batch, tree_sampler):
         """Run the GLM head with its normal processor and exchange only winners."""
+        from vllm.distributed import tensor_model_parallel_all_gather
+
+        from vllm_ascend.ops.triton.spec_decode.tree.target_sample import merge_vocab_winners, tree_target_sample
         from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
 
         head = self.model.lm_head
@@ -190,7 +199,17 @@ class AscendTreeDSAModelState(TreeSamplingMixin, AscendModelState):
         if not self._reported_shards:
             logger.info("GLM tree sharded target sampling active: %d valid vocabulary columns per local shard", valid)
             self._reported_shards = True
-        return sampler(logits[:, :valid], input_batch, first_token=shard.org_vocab_start_index)
+        sampling = tree_sampler.sampler.sampling_states
+        local = tree_target_sample(
+            logits[:, :valid],
+            input_batch.expanded_idx_mapping,
+            input_batch.positions[input_batch.logits_indices],
+            sampling.temperature.gpu,
+            sampling.seeds.gpu,
+            first_token=shard.org_vocab_start_index,
+        )
+        pairs = tensor_model_parallel_all_gather(local, dim=0)
+        return tree_sampler.verify(input_batch, merge_vocab_winners(pairs.view(-1, logits.shape[0], 2)))
 
     def _rows(self, batch, full: bool, for_capture: bool):
         count = batch.num_reqs
@@ -258,13 +277,11 @@ class AscendTreeDSAModelState(TreeSamplingMixin, AscendModelState):
         rows = self._rows(input_batch, full, for_capture)
         if rows is None or rows.shape[0] == 0:
             return result
-        tree = input_batch.tree_layout
-        if tree is None:
+        visibility = input_batch.spec_tree_visibility
+        if visibility is None:
             if not (for_capture or input_batch.is_dummy):
                 raise RuntimeError("Missing GLM tree layout for verification")
             visibility = rows.new_zeros((self.max_num_reqs, WIDTH - 1, WIDTH - 1), dtype=torch.bool)
-        else:
-            visibility = tree.visibility
 
         seen = set()
         mla = {}

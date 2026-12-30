@@ -189,11 +189,6 @@ class TreeShape:
             raise ValueError("GLM MegaTree requires draft depth and node budget 15")
 
     @property
-    def draft_query_width(self) -> int:
-        """DFlash2 projects one anchor followed by all draft positions."""
-        return 1 + self.draft_depth
-
-    @property
     def target_verification_width(self) -> int:
         """Maximum target rows per request, including the accepted root."""
         return 1 + self.draft_node_budget
