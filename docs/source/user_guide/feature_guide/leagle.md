@@ -314,6 +314,50 @@ generated token IDs, acceptance length and TPOT before enabling optional
 draft optimizations. For the draft, see [host dispatch](#experimental-host-dispatch-for-the-drafter)
 and [contiguous KV updates](#experimental-contiguous-kv-updates).
 
+## Experimental paged FA3 for the LEAGLE draft
+
+Use the paired vLLM and vLLM-Ascend branches with the V2 runner. In an
+existing text-only Qwen3.6-35B-A3B TP2 setup, enable the **draft** option
+inside `speculative_config`. Keep the existing target attention settings.
+
+```python
+speculative_config = {
+    "method": "leagle",
+    "model": draft_name,
+    "num_speculative_tokens": 7,
+    "leagle_draft_paged_fa3": True,
+}
+```
+
+This requires BF16, full attention in all draft layers, context KV reuse,
+static draft KV, and a compatible `flash_attn_npu_3` installation with
+device-side scheduling. Use eager or `FULL_DECODE_ONLY` for the hybrid target.
+The one-request verification graph has 8 tokens for 7 proposals.
+Startup checks local Q/KV geometry, a cross-page append and unequal lengths.
+Look for `LEAGLE draft paged FA3 enabled`. Unsupported configurations fail
+at startup. Remove the option or set it to `False` and restart to use SDPA.
+
+Each TP rank reserves private 128-token pages per request slot, sized for
+the configured maximum length plus the synthetic suffix. These pages are
+independent of target KV allocation and do not reduce the maximum context
+reservation dynamically. Only target updates advance verified lengths.
+Each step writes the new suffix and passes device lengths to FA3. Recurrent
+visits restore their own short draft histories. No dense prefix mask or
+context-size rollout buckets are needed. The paged path ignores
+`leagle_extra_context_buckets` and `leagle_share_prefix_kv`.
+
+Before benchmarking, run the device checks in the vLLM-Ascend checkout.
+
+```bash
+python -m pytest -q --confcutdir=tests/standalone tests/standalone/test_leagle_dispatch.py -k paged_fa3
+```
+
+Check that the NPU cases ran. Compare identical prompts and sampling
+settings with the switch off and on. Check acceptance by position, output
+tokens, ITL, TPOT and draft duration at 32K, 64K and near the context limit.
+Allow space for generation. FA3 generates scheduling metadata per draft
+step, so measure the entire rollout including this overhead.
+
 ## Experimental host dispatch for the drafter
 
 With the matching LEAGLE vLLM changes, `VLLM_ASCEND_LEAGLE_FAST_DISPATCH=1`

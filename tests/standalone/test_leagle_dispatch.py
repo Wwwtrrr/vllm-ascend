@@ -15,6 +15,91 @@ import torch
 _SPECULATOR_MODULE = "vllm.v1.worker.gpu.spec_decode.leagle.speculator"
 
 
+def _paged_class():
+    path = Path(__file__).resolve().parents[2] / "vllm_ascend/worker/v2/spec_decode/leagle_paged.py"
+    spec = importlib.util.spec_from_file_location("leagle_paged", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.PagedDraftFA3
+
+
+def test_paged_fa3_probe_checks_lengths_and_page_order():
+    cls = _paged_class()
+    backend = cls.__new__(cls)
+    backend.heads, backend.kv_heads, backend.dim = 4, 2, 8
+    backend.scatter = lambda dst, rows, src: dst.index_copy_(0, rows.flatten(), src)
+    backend.tiling = lambda **kw: kw
+
+    def flash(q, k, v, **kwargs):
+        meta = kwargs["scheduler_metadata"]
+        assert meta["cache_seqlens"] is kwargs["cache_seqlens"]
+        assert meta["cu_seqlens_q"] is kwargs["cu_seqlens_q"]
+        assert meta["page_size"] == 128 and meta["max_seqlen_k"] == 256
+        assert meta["num_heads_kv"] == 2 and not kwargs["causal"]
+        result = []
+        for row, n in zip(kwargs["page_table"], kwargs["cache_seqlens"]):
+            values = v.index_select(0, row).flatten(0, 1)[:n]
+            result.append(values.float().mean(0).repeat_interleave(2, dim=0))
+        return torch.stack(result).to(q.dtype)
+
+    backend.flash = flash
+    backend._probe("cpu")
+    backend.flash = lambda q, *args, **kwargs: torch.zeros_like(q)
+    with pytest.raises(RuntimeError, match="preflight"):
+        backend._probe("cpu")
+
+
+@pytest.mark.parametrize("heads,kv_heads,dim", [(8, 1, 256), (16, 4, 128)])
+@torch.inference_mode()
+def test_paged_fa3_npu_replay(heads, kv_heads, dim):
+    pytest.importorskip("torch_npu")
+    pytest.importorskip("flash_attn_npu_3")
+    if not torch.npu.is_available():
+        pytest.skip("requires an Ascend NPU")
+    device = torch.device("npu", torch.npu.current_device())
+    attn = SimpleNamespace(num_heads=heads, num_kv_heads=kv_heads, head_dim=dim)
+    model = SimpleNamespace(layers=[SimpleNamespace(self_attn=attn)])
+    backend = _paged_class()(model, device, torch.bfloat16)
+    opts = dict(device=device, dtype=torch.bfloat16)
+    q = torch.randn(2, heads, dim, **opts)
+    pages = tuple(torch.randn(4, 128, kv_heads, dim, **opts) for _ in range(2))
+    table = torch.tensor([[0, 1], [2, 3]], device=device, dtype=torch.int32)
+    offsets = torch.arange(3, device=device, dtype=torch.int32)
+    lengths = torch.tensor([16, 32], device=device, dtype=torch.int32)
+    rows = torch.tensor([15, 287], device=device)
+    new = torch.randn(2, kv_heads, dim, **opts)
+
+    def forward():
+        backend.write(pages[1], rows, new)
+        return backend.attend(q, pages, backend.prepare(lengths, table, offsets))
+
+    stream = torch.npu.Stream()
+    stream.wait_stream(torch.npu.current_stream())
+    with torch.npu.stream(stream):
+        forward()
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph, stream=stream):
+            output = forward()
+        for sizes in ([129, 23], [7, 252]):
+            lengths.copy_(torch.tensor(sizes, dtype=torch.int32, device=device))
+            rows.copy_(torch.tensor([sizes[0] - 1, 255 + sizes[1]], device=device))
+            new.normal_()
+            graph.replay()
+            torch.testing.assert_close(pages[1].flatten(0, 1).index_select(0, rows).cpu(), new.cpu())
+            for i, n in enumerate(sizes):
+                k, v = [
+                    t[2 * i : 2 * i + 2]
+                    .cpu()
+                    .float()
+                    .flatten(0, 1)[:n]
+                    .transpose(0, 1)
+                    .repeat_interleave(heads // kv_heads, dim=0)
+                    for t in pages
+                ]
+                expected = torch.nn.functional.scaled_dot_product_attention(q[i].cpu().float()[:, None], k, v)
+                torch.testing.assert_close(output[i].cpu().float(), expected[:, 0], atol=0.025, rtol=0.025)
+
+
 @pytest.fixture
 def adapter(monkeypatch):
     monkeypatch.setitem(sys.modules, "vllm.logger", SimpleNamespace(logger=logging.getLogger(__name__)))

@@ -71,6 +71,11 @@ def _prepare_scatter(execution, ops):
 class AscendLEagleSpeculator(LEagleSpeculator):
     """PyTorch SDPA on NPU, with native ACL FULL graphs for the drafter."""
 
+    def create_paged_draft_backend(self):
+        from vllm_ascend.worker.v2.spec_decode.leagle_paged import PagedDraftFA3
+
+        return PagedDraftFA3(self.model, self.device, self.dtype)
+
     def configure_lm_head_quantization(self):
         mode = getattr(self.speculative_config, "leagle_lm_head_quantization", None)
         if mode is None:
@@ -141,7 +146,11 @@ class AscendLEagleSpeculator(LEagleSpeculator):
                 execution.fast_dispatch = bool(sync and PIN_MEMORY and _probe_dispatch(device))
             except (AttributeError, ImportError, RuntimeError, TypeError, ValueError) as exc:
                 logger.warning("LEAGLE dispatch preflight failed, retaining synchronous copies (%s)", exc)
-        if envs.VLLM_ASCEND_LEAGLE_FLAT_KV and hasattr(execution, "prepare_flat_kv_update"):
+        if (
+            envs.VLLM_ASCEND_LEAGLE_FLAT_KV
+            and getattr(execution, "paged_backend", None) is None
+            and hasattr(execution, "prepare_flat_kv_update")
+        ):
             try:
                 import torch_npu
 
