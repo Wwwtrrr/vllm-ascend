@@ -71,54 +71,6 @@ def _prepare_scatter(execution, ops):
 class AscendLEagleSpeculator(LEagleSpeculator):
     """PyTorch SDPA on NPU, with native ACL FULL graphs for the drafter."""
 
-    supports_rank_local_pd = True
-
-    @staticmethod
-    def validate_transfer(config):
-        transfer = config.kv_transfer_config
-        extra = transfer.kv_connector_extra_config or {}
-        direct = extra.get("leagle_transfer_draft_kv", True)
-        if not isinstance(direct, bool):
-            raise ValueError("LEAGLE PD leagle_transfer_draft_kv must be a boolean")
-        if direct and not hasattr(LEagleSpeculator, "supports_rank_local_pd"):
-            raise ValueError("LEAGLE PD draft KV requires the matching vLLM branch")
-        # The context is produced after target forward, so a layerwise push
-        # would publish before the corresponding LEAGLE pages have been filled.
-        if (
-            transfer.kv_connector != "MooncakeConnectorV2"
-            or transfer.kv_role not in ("kv_producer", "kv_consumer")
-            or extra.get("use_layerwise", False)
-            or extra.get("local_decode_benchmark", False)
-            or extra.get("transfer_backend", "mooncake") != "mooncake"
-            or transfer.kv_load_failure_policy != "fail"
-        ):
-            raise ValueError(
-                "LEAGLE PD requires real MooncakeConnectorV2 pull, kv_producer or kv_consumer, "
-                "and kv_load_failure_policy='fail'"
-            )
-        parallel = config.parallel_config
-        for side in ("prefill", "decode"):
-            topology = extra.get(side, {})
-            if (
-                parallel.data_parallel_size != 1
-                or topology.get("dp_size", 1) != 1
-                or topology.get("tp_size", 1) != parallel.tensor_parallel_size
-            ):
-                raise ValueError("LEAGLE PD requires DP=1 and matching prefill/decode tp_size")
-        if config.model_config.dtype != torch.bfloat16 or config.cache_config.cache_dtype not in ("auto", "bfloat16"):
-            raise ValueError("LEAGLE PD requires BF16 model and cache")
-        if config.scheduler_config.async_scheduling or not config.speculative_config.leagle_reuse_context_kv:
-            raise ValueError("LEAGLE PD requires synchronous scheduling and leagle_reuse_context_kv=True")
-        additional = config.additional_config or {}
-        for key in ("enable_kvpp", "leagle_target_input_full_graph", "leagle_target_device_fa3"):
-            if additional.get(key):
-                raise ValueError(f"LEAGLE PD does not support additional_config.{key}")
-        logger.info(
-            "LEAGLE PD enabled with MooncakeConnectorV2 pull, role=%s, payload=%s",
-            transfer.kv_role,
-            "direct KV" if direct else "projected features",
-        )
-
     def configure_lm_head_quantization(self):
         mode = getattr(self.speculative_config, "leagle_lm_head_quantization", None)
         if mode is None:

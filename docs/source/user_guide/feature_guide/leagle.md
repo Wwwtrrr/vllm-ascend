@@ -150,7 +150,7 @@ For optional FA3 on the full-attention layers, see
 [Hybrid Qwen3.6 targets](#hybrid-qwen36-targets).
 
 It supports greedy draft proposals with the framework's
-normal target verification. Prefix caching, target LoRA,
+normal target verification. Prefix caching, remote KV transfer, target LoRA,
 watermarking, quantized drafts, parallel drafting and adaptive verification are
 not supported. It reserves a dense projected target-feature buffer sized by
 `max_num_seqs * max_model_len * hidden_size`; it rebuilds draft KV each proposal
@@ -204,74 +204,6 @@ additional memory. Start with small request/length limits and check available
 memory before increasing them. Cached K/V requires fixed runtime RoPE scaling.
 These changes do not add paged FIA attention. Training chunked loss and DDP
 remain training-repository settings, not vLLM/Ascend serving options.
-
-## Experimental disaggregated prefill
-
-Use the paired vLLM and Ascend branches and a Mooncake build with Ascend
-Direct support. The single-node example uses four NPUs for Qwen3.6-35B-A3B.
-Prefill uses devices 0 and 1 and decode uses 2 and 3. Both load the same BF16
-target and LEAGLE checkpoint, with seven speculative tokens and one request
-at a time. Configure CANN, HCCL and Mooncake as described by the launcher's
-`--help`. Start with the default 8192-token limit.
-
-For a single command that starts both engines and the proxy, runs the benchmark
-and stops all three services, run the following from the Ascend repository.
-The JSONL input should contain a `question`, `prompt` or `turns` field per row.
-
-```bash
-python benchmarks/leagle/benchmark_leagle_pd.py --pd --dry-run
-python benchmarks/leagle/benchmark_leagle_pd.py --pd \
-  --model /models/Qwen3.6-35B-A3B --draft /models/leagle \
-  --dataset prompts.jsonl --num-prompts 5
-```
-
-The benchmark writes service logs, answers and metrics under `./pd_results`.
-Pass `--decode-graph` to enable decode graphs or `--projected-prefix` to run
-the previous transfer mode. For manual serving, start each service in its
-own terminal and use the same checkpoint arguments on both engines.
-
-```bash
-cd examples/disaggregated_prefill_v1
-python launch_leagle_pd.py dry-run --model /models/Qwen3.6-35B-A3B --draft /models/leagle
-python launch_leagle_pd.py prefill --model /models/Qwen3.6-35B-A3B --draft /models/leagle
-python launch_leagle_pd.py decode --model /models/Qwen3.6-35B-A3B --draft /models/leagle
-python launch_leagle_pd.py proxy
-```
-
-Send requests to the proxy at `http://127.0.0.1:9000/v1/chat/completions`.
-Check the decode workers for `LEAGLE PD restored the transferred draft prefix (direct KV)`
-after the first real transfer. Verify that transferred bytes and draft counts
-increase on the decoder. The launcher
-includes a sample request and metric queries. After verifying eager execution,
-add `--decode-graph` to the decode command for `FULL_DECODE_ONLY`. Initial
-draft KV restoration runs outside the replayed graphs.
-
-The default mode transfers the draft keys and values that prefill already
-computed. Each decode rank pulls its own shard, including the rotated keys,
-and copies the verified prefix into the local draft cache. The decode worker
-still computes the final prompt token if the scheduler leaves it out of the
-transfer. Both engines must use the same mode and matching draft weights.
-
-For an A/B test, restart both engines with `--projected-prefix`. This sets
-`leagle_transfer_draft_kv` to `false` in `kv_connector_extra_config` on both
-sides. The decoder then rebuilds draft KV from projected features. Check the
-log for `(projected features)`. Compare time to first token, transferred bytes,
-output tokens per second and acceptance length on the same prompts.
-
-The adapter requires MooncakeConnectorV2 pull, separate producer and consumer
-roles, equal TP, DP=PP=PCP=DCP=1, synchronous scheduling, real KV transfers,
-and `kv_load_failure_policy="fail"`. Keep `leagle_reuse_context_kv` enabled.
-Leave prefix caching, KVPP, `leagle_target_input_full_graph` and
-`leagle_target_device_fa3` disabled. The producer needs the draft checkpoint
-in both modes.
-
-For long prompts, increase `--max-model-len` on both engines to cover the prompt
-and generated tokens. To test concurrency, set the same `--max-num-seqs`
-on both services. The extra cache layer uses the KV cache budget. For BF16,
-the draft KV payload per token per rank is `4 × local KV heads × head dimension`
-bytes summed over physical draft layers. Repeated visits to a layer share
-one copy. The projected mode uses `2 × hidden size` bytes per token per rank.
-Allow for page padding and the local draft buffers in both modes.
 
 ## Target input preparation in the FULL graph
 

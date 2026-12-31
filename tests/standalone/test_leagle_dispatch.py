@@ -25,8 +25,6 @@ def adapter(monkeypatch):
     upstream = ModuleType(_SPECULATOR_MODULE)
 
     class LEagleSpeculator:
-        supports_rank_local_pd = False
-
         def __init__(self, config, device):
             self.config, self.device = config, device
             self.full_draft = True
@@ -47,54 +45,6 @@ def adapter(monkeypatch):
     spec.loader.exec_module(adapter)
     monkeypatch.setitem(sys.modules, name, adapter)
     return adapter
-
-
-@pytest.mark.parametrize("role", ["kv_producer", "kv_consumer"])
-def test_leagle_pd_requires_symmetric_real_pull(adapter, role):
-    extra = {"prefill": {"tp_size": 2}, "decode": {"tp_size": 2}}
-    transfer = SimpleNamespace(
-        kv_connector="MooncakeConnectorV2", kv_role=role, kv_load_failure_policy="fail", kv_connector_extra_config=extra
-    )
-    config = SimpleNamespace(
-        kv_transfer_config=transfer,
-        model_config=SimpleNamespace(dtype=torch.bfloat16),
-        cache_config=SimpleNamespace(cache_dtype="auto"),
-        parallel_config=SimpleNamespace(tensor_parallel_size=2, data_parallel_size=1),
-        scheduler_config=SimpleNamespace(async_scheduling=False),
-        speculative_config=SimpleNamespace(leagle_reuse_context_kv=True),
-        additional_config={},
-    )
-    validate = adapter.AscendLEagleSpeculator.validate_transfer
-    validate(config)
-    for obj, key, value in (
-        (transfer, "kv_connector", "OtherConnector"),
-        (transfer, "kv_role", "kv_both"),
-        (transfer, "kv_load_failure_policy", "recompute"),
-        (config.model_config, "dtype", torch.float16),
-        (config.cache_config, "cache_dtype", "int8"),
-        (config.parallel_config, "data_parallel_size", 2),
-        (config.scheduler_config, "async_scheduling", True),
-        (config.speculative_config, "leagle_reuse_context_kv", False),
-        (config, "additional_config", {"leagle_target_input_full_graph": True}),
-        (config, "additional_config", {"leagle_target_device_fa3": True}),
-        (config, "additional_config", {"enable_kvpp": True}),
-        (transfer, "kv_connector_extra_config", dict(extra, decode={"tp_size": 1})),
-        (transfer, "kv_connector_extra_config", dict(extra, use_layerwise=True)),
-        (transfer, "kv_connector_extra_config", dict(extra, local_decode_benchmark=True)),
-        (transfer, "kv_connector_extra_config", dict(extra, leagle_transfer_draft_kv="false")),
-    ):
-        original = getattr(obj, key)
-        setattr(obj, key, value)
-        with pytest.raises(ValueError, match="LEAGLE PD"):
-            validate(config)
-        setattr(obj, key, original)
-
-    # A mismatched vLLM would silently publish the older projected features.
-    del adapter.LEagleSpeculator.supports_rank_local_pd
-    with pytest.raises(ValueError, match="matching vLLM"):
-        validate(config)
-    extra["leagle_transfer_draft_kv"] = False
-    validate(config)
 
 
 @pytest.mark.parametrize("width", [32, 64, 96, 128, 256])

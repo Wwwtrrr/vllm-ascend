@@ -51,10 +51,6 @@ class MLAAttentionSpec(FullAttentionSpec):
     pass
 
 
-class HiddenStateCacheSpec(MLAAttentionSpec):
-    pass
-
-
 class SlidingWindowSpec(AttentionSpec):
     pass
 
@@ -158,8 +154,6 @@ def worker():
         "pull_worker.py",
         "MooncakePullRecvingThread",
         {
-            "_build_remote_transfer_layout",
-            "_build_transfer_block_buckets",
             "_get_attention_dcp_sizes",
             "_get_layer_remote_tp_rank_groups",
             "_is_circular_layer",
@@ -259,68 +253,6 @@ def test_circular_policy_overrides_sharded_attention_layout(worker):
     worker.block_shapes = [[(1, 16, 4)]]
     worker.kv_cache_config.kv_cache_groups[0].manager_cls = CircularBufferManager
     assert worker._get_layer_remote_tp_rank_groups(0, 0, spec, remote, 1, 4, 1) == [[0, 1, 2, 3]]
-
-
-def test_sharded_hidden_state_stays_on_matching_rank_while_replicas_rotate(worker):
-    worker.tp_size, worker.tp_rank, worker.dcp_size = 2, 1, 1
-    worker.layer_names = ["replica", "shard"]
-    worker.spec_indices = worker.group_indices = [0, 1]
-    worker.kv_cache_specs = [
-        HiddenStateCacheSpec(dcp_sharded=False),
-        HiddenStateCacheSpec(dcp_sharded=False, tp_replicated=False),
-    ]
-    worker.layer_block_sizes, worker.block_size_scales = [16, 16], [[1], [1]]
-    worker.kv_cache_config.kv_cache_groups = [full_group(False), full_group(False)]
-    for group in worker.kv_cache_config.kv_cache_groups:
-        group.host_resident = False
-    remote = SimpleNamespace(
-        layer_names=["shard", "replica"],
-        layer_dcp_sizes=[1, 1],
-        layer_block_sizes=[16, 16],
-        group_indices=[0, 1],
-        block_size_scales=[[1], [1]],
-        cp_kv_cache_interleave_size=16,
-        indexer_replication_sizes=[0, 0],
-    )
-    metadata = SimpleNamespace(pcp_size=1, tp_size=2, dcp_size=1, use_kv_pp=False, metadata_by_pp_rank={0: remote})
-    groups, pairs = worker._build_remote_transfer_layout(metadata)
-    assert groups[0] == {(0, 1): [[0, 1]], (1, 0): [[1]]}
-    # A stateful target replays the 33rd token locally. Only two pages
-    # were published by the producer, even when D allocated a third.
-    request = SimpleNamespace(
-        local_block_ids=([10, 11, 12], [13, 14, 15]),
-        local_full_block_ids=([10, 11, 12], [13, 14, 15]),
-        remote_block_ids=([20, 21], [22, 23]),
-        num_computed_tokens=0,
-        num_external_tokens=32,
-        local_num_prompt_tokens=33,
-        remote_num_prompt_tokens=32,
-    )
-    requests = {"a": request, "b": request}
-    buckets, _ = worker._build_transfer_block_buckets(remote, pairs[0], groups[0], 1, 1, requests, {})
-    assert buckets[(0, 0)] == {0: {(0, 1): [("a", [10, 11], [22, 23])]}}
-    assert buckets[(0, 1)][0][(0, 1)] == [("b", [10, 11], [22, 23])]
-    assert buckets[(0, 1)][1][(1, 0)] == [(name, [13, 14], [20, 21]) for name in requests]
-    for local, producer, count in (
-        ([13, 14], [20], 32),
-        ([13, 14], [20, 0], 32),
-        ([13], [20, 21], 32),
-        ([13, 14], [20, 21], 31),
-    ):
-        request.local_block_ids = ([10, 11, 12], local)
-        request.remote_block_ids = (producer, [22, 23])
-        request.remote_num_prompt_tokens = count
-        with pytest.raises(ValueError, match="Missing TP-sharded"):
-            worker._build_transfer_block_buckets(remote, pairs[0], groups[0], 1, 1, requests, {})
-
-
-@pytest.mark.parametrize("tp,pcp,dcp,layer_dcp", [(2, 1, 1, 1), (4, 2, 1, 1), (4, 1, 2, 1), (4, 1, 1, 2)])
-def test_sharded_hidden_state_rejects_incompatible_producer_layout(worker, tp, pcp, dcp, layer_dcp):
-    worker.dcp_size = 1
-    spec = HiddenStateCacheSpec(dcp_sharded=False, tp_replicated=False)
-    remote = SimpleNamespace(layer_dcp_sizes=[layer_dcp])
-    with pytest.raises(ValueError, match="equal P/D TP and PCP=DCP=1"):
-        worker._get_layer_remote_tp_rank_groups(0, 0, spec, remote, pcp, tp, dcp)
 
 
 @pytest.mark.parametrize("sharded,expected", [(False, [0, 1, 2, 3]), (True, [0, 1])])
